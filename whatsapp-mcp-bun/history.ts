@@ -1,11 +1,11 @@
 import { Database } from 'bun:sqlite';
 import { join } from 'node:path';
-import { createReadStream, existsSync, mkdirSync } from 'node:fs';
-import { createInterface } from 'node:readline';
+import { existsSync, mkdirSync } from 'node:fs';
 import { z } from 'zod';
 import { storeDir } from './bridge';
 import { localShort, renderMessage, shortId } from './compact';
 import { fold, readContacts } from './contacts';
+import { readReceipts } from './receipts';
 
 const historyPath = join(storeDir, 'messages.db');
 const agentPath = join(storeDir, 'assistant.db');
@@ -136,6 +136,53 @@ function knownSender(sender: string | null, chat: string): string {
   return sender;
 }
 
+export function quoteFromHistory(input: { chat: string; id: string; sender: string; text: string }) {
+  const contacts = readContacts();
+  const stored = existsSync(historyPath) ? read(db => {
+    const chat = input.chat ? resolveChat(db, input.chat, contacts) : null;
+    const id = expandId(db, input.id, chat ?? undefined);
+    const rows = db.query<Pick<Message, 'id' | 'chat_jid' | 'sender' | 'content'>, [string, string | null, string | null]>(
+      'SELECT id, chat_jid, sender, content FROM messages WHERE id = ? AND (? IS NULL OR chat_jid = ?) LIMIT 2',
+    ).all(id, chat, chat);
+    if (rows.length > 1) throw new Error('ID presente en varios chats. Indica el chat.');
+    return rows[0];
+  }) : undefined;
+  if (!stored) {
+    if (input.chat && input.text && !input.id.startsWith('#') && (!input.chat.endsWith('@g.us') || input.sender)) {
+      return { chat_jid: chatJid(input.chat), quoted_message_id: input.id };
+    }
+    throw new Error('Mensaje citado no encontrado. Lee el historial del chat y usa su ID.');
+  }
+  const rawSender = knownSender(stored.sender, stored.chat_jid);
+  const sender = rawSender.includes('@') ? rawSender : contacts.canonical(rawSender);
+  const group = stored.chat_jid.endsWith('@g.us');
+  const participant = sender.includes('@') ? sender : input.sender || (!group ? stored.chat_jid : '');
+  if (!participant) throw new Error('El historial no identifica al remitente. Indica quoted_sender.');
+  const text = stored.content || input.text;
+  if (!text) throw new Error('El historial no contiene texto para citar este mensaje.');
+  return { chat_jid: stored.chat_jid, quoted_message_id: stored.id, quoted_sender: participant, quoted_text: text };
+}
+
+function searchExcerpt(text: string | null, query: string | undefined, max: number): string | null {
+  if (!text || !query || max <= 0 || text.length <= max) return text;
+  const target = fold(query);
+  const match = fold(text).indexOf(target);
+  if (match < 0 || match + target.length <= max) return text;
+  // Map the normalized match offset back to the original Unicode text.
+  let offset = 0;
+  let normalized = 0;
+  for (const character of text) {
+    if (normalized >= match) break;
+    normalized += fold(character).length;
+    offset += character.length;
+  }
+  const start = Math.max(0, offset - Math.floor(max / 3));
+  const head = start ? '…' : '';
+  const body = text.slice(start, start + Math.max(0, max - head.length));
+  const clipped = start + body.length < text.length;
+  return head + (clipped && body ? body.slice(0, -1) + '…' : body);
+}
+
 type Cursor = { row_key: number; sort_time: number | null };
 
 export function createHistoryTools(seen: ReadState) {
@@ -223,7 +270,7 @@ export function createHistoryTools(seen: ReadState) {
           group.push(renderMessage({
             id: row.id, sender: knownSender(row.sender, row.chat_jid) || undefined,
             sender_name: row.sender_name, from_me: !!row.is_from_me, ts,
-            type: row.media_type || 'text', text: row.content, media: { name: row.filename },
+            type: row.media_type || 'text', text: searchExcerpt(row.content, query, max_chars), media: { name: row.filename },
           }, { ids: true, maxChars: max_chars }, Number.isFinite(ts) ? localShort : () => row.timestamp));
         }
         const transcript = [...groups.values()].flat().join('\n');
@@ -264,26 +311,20 @@ export function createHistoryTools(seen: ReadState) {
       },
     },
     receipts: {
-      description: 'Read delivered/read/played events captured by the bridge.',
+      description: 'Latest delivery/read/play status per reader and message.',
       schema: z.object({
         chat_jid: z.string().optional(),
         message_id: z.string().optional(),
         limit: z.number().int().min(1).max(100).default(25),
+        detail: z.boolean().default(false),
       }),
-      run: async ({ chat_jid, message_id, limit }: { chat_jid?: string; message_id?: string; limit: number }) => {
-        const id = message_id ? resolveMessageId(message_id, chat_jid) : undefined;
-        const path = join(storeDir, 'events.jsonl');
-        if (!existsSync(path)) return [];
-        const rows = [];
-        for await (const line of createInterface({ input: createReadStream(path), crlfDelay: Infinity })) {
-          let event;
-          try { event = JSON.parse(line); } catch { continue; }
-          if (event.type !== 'receipt' || (chat_jid && event.chat_jid !== chat_jid)) continue;
-          if (id && !event.message_ids?.includes(id)) continue;
-          rows.push(event);
-          if (rows.length > limit) rows.shift();
-        }
-        return rows.reverse();
+      run: async ({ chat_jid, message_id, limit, detail }: {
+        chat_jid?: string; message_id?: string; limit: number; detail: boolean;
+      }) => {
+        const chat = chat_jid ? chatJid(chat_jid) : undefined;
+        const id = message_id ? resolveMessageId(message_id, chat) : undefined;
+        const result = await readReceipts(chat, id, limit, detail);
+        return detail || result.length ? result : 'Sin recibos registrados.';
       },
     },
     report: {
@@ -297,20 +338,33 @@ export function createHistoryTools(seen: ReadState) {
       run: ({ breakdown, chat_jid, days, limit }: {
         breakdown: 'day' | 'hour' | 'sender' | 'media'; chat_jid?: string; days: number; limit: number;
       }) => {
-        if (!existsSync(historyPath)) return [];
+        if (!existsSync(historyPath)) return { total: 0, rows: [] };
+        const contacts = readContacts();
         const field = {
           day: "strftime('%Y-%m-%d', timestamp, 'localtime')",
           hour: "strftime('%H:00', timestamp, 'localtime')",
-          sender: 'sender',
+          sender: "CASE WHEN is_from_me = 1 THEN 'me' ELSE canonical_sender(sender, chat_jid) END",
           media: "coalesce(nullif(media_type, ''), 'text')",
         }[breakdown];
-        return read(db => db.query(`
-          SELECT ${field} AS bucket, count(*) AS messages,
-                 sum(is_from_me) AS sent, sum(1 - is_from_me) AS received
-          FROM messages
-          WHERE julianday(timestamp) >= julianday('now', ?) AND (? IS NULL OR chat_jid = ?)
-          GROUP BY bucket ORDER BY messages DESC, bucket LIMIT ?
-        `).all(`-${days} days`, chat_jid ?? null, chat_jid ?? null, limit));
+        type Bucket = { bucket: string; messages: number; sent: number; received: number; total: number };
+        const data = read(db => {
+          const jid = chat_jid ? resolveChat(db, chat_jid, contacts) : null;
+          if (breakdown === 'sender') {
+            db.function('canonical_sender', { deterministic: true }, (sender: string | null, chat: string) =>
+              contacts.canonical(knownSender(sender, chat)) || '?');
+          }
+          return db.query<Bucket, [string, string | null, string | null, number]>(`
+            SELECT ${field} AS bucket, count(*) AS messages,
+                   sum(is_from_me) AS sent, sum(1 - is_from_me) AS received,
+                   sum(count(*)) OVER () AS total
+            FROM messages
+            WHERE julianday(timestamp) >= julianday('now', ?) AND (? IS NULL OR chat_jid = ?)
+            GROUP BY bucket ORDER BY messages DESC, bucket LIMIT ?
+          `).all(`-${days} days`, jid, jid, limit);
+        });
+        return { total: data[0]?.total ?? 0, rows: data.map(({ total, ...row }) => ({
+          ...row, ...(breakdown === 'sender' && contacts.name(row.bucket) ? { name: contacts.name(row.bucket) } : {}),
+        })) };
       },
     },
     chat_memory: {
@@ -327,8 +381,10 @@ export function createHistoryTools(seen: ReadState) {
           db.run('CREATE TABLE IF NOT EXISTS chat_memory (chat_jid TEXT PRIMARY KEY, note TEXT NOT NULL)');
           if (input.action === 'set') {
             db.run('INSERT OR REPLACE INTO chat_memory VALUES (?, ?)', [input.chat_jid, input.note!]);
+            return 'Nota guardada.';
           } else if (input.action === 'delete') {
-            db.run('DELETE FROM chat_memory WHERE chat_jid = ?', [input.chat_jid]);
+            const result = db.run('DELETE FROM chat_memory WHERE chat_jid = ?', [input.chat_jid]);
+            return result.changes ? 'Nota eliminada.' : 'Sin nota.';
           }
           return db.query('SELECT note FROM chat_memory WHERE chat_jid = ?').get(input.chat_jid) ?? { note: null };
         } finally {

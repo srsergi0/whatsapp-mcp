@@ -42,3 +42,22 @@ chats con el mismo nombre, usa el JID que corresponda.
 - `get_messages` e `inbox` devuelven texto compacto por defecto. Usa
   `format: "json"` para datos estructurados. `get_messages` acepta
   `max_chars: 0` para leer el texto completo en formato compacto.
+
+## Respuestas breves y detalle
+
+- Para citar un mensaje del historial, llama a `message_action` con
+  `action: "reply_with_quote"` y `params: {"quoted_message_id":"#ID","message":"Mi respuesta"}`.
+  Si el ID coincide en varios chats, añade `chat_jid`. La cita se arma
+  con el texto y el remitente guardados.
+- `group` devuelve los datos principales. En `get_group_info`, usa
+  `params.view` con `admins`, `members` o `settings` según lo que necesites.
+- `poll` devuelve totales y cuenta el último voto registrado por persona.
+  En `get_poll_results`, usa `params.view: "voters"` para ver los votos
+  individuales. Los resultados cubren los votos que registró el puente.
+- `receipts` devuelve el estado más avanzado registrado por persona y
+  mensaje. Usa `detail: true` para consultar los eventos originales.
+- Las acciones agrupadas aceptan `detail: true` para recuperar el resultado
+  ampliado. `get_recent_events` acepta `params.type` y `params.chat_jid`.
+- Para encontrar una acción por intención, usa `action: "help"` y
+  `params: {"query":"silenciar chat"}`. La respuesta indica qué herramienta
+  llamar y los parámetros obligatorios.

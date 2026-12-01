@@ -861,7 +861,7 @@ func main() {
 					appendJSONL("store/poll_votes.jsonl", map[string]interface{}{
 						"poll_id": pollID, "chat_jid": v.Info.Chat.String(),
 						"voter": v.Info.Sender.String(), "selected_hashes": hashes,
-						"ts": time.Now().Format(time.RFC3339),
+						"ts": v.Info.Timestamp.Format(time.RFC3339Nano),
 					})
 					logEvent("poll_vote", map[string]interface{}{"poll_id": pollID, "chat_jid": v.Info.Chat.String(), "voter": v.Info.Sender.String()})
 				}

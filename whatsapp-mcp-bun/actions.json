@@ -4,7 +4,7 @@
     "send_reaction": {"description": "React with an emoji to a message. sender = JID of the original message author (needed in groups).", "params": {"chat_jid": {"type": "str"}, "message_id": {"type": "str"}, "reaction": {"type": "str"}, "sender": {"type": "str", "default": ""}}},
     "edit_message": {"description": "Edit a message I sent (WhatsApp edit window applies).", "params": {"chat_jid": {"type": "str"}, "message_id": {"type": "str"}, "new_text": {"type": "str"}}},
     "revoke_message": {"description": "Delete a message for everyone (revoke).", "params": {"chat_jid": {"type": "str"}, "message_id": {"type": "str"}}},
-    "reply_with_quote": {"description": "Reply quoting a specific message.", "params": {"chat_jid": {"type": "str"}, "quoted_message_id": {"type": "str"}, "quoted_text": {"type": "str"}, "message": {"type": "str"}, "quoted_sender": {"type": "str", "default": ""}}},
+    "reply_with_quote": {"description": "Reply using a history #ID; add the chat only if needed.", "params": {"chat_jid": {"type": "str", "default": ""}, "quoted_message_id": {"type": "str"}, "quoted_text": {"type": "str", "default": ""}, "message": {"type": "str"}, "quoted_sender": {"type": "str", "default": ""}}},
     "forward_message": {"description": "Forward a text message stored locally to another chat (text only; media is not in the local store as protobuf).", "params": {"chat_jid": {"type": "str"}, "message_id": {"type": "str"}, "target_jid": {"type": "str"}}},
     "send_chat_presence": {"description": "Show typing/recording presence in a chat. state: composing|paused, media: text|audio.", "params": {"chat_jid": {"type": "str"}, "state": {"type": "str", "default": "composing"}, "media": {"type": "str", "default": "text"}}},
     "send_presence": {"description": "Set my presence: available|unavailable.", "params": {"state": {"type": "str", "default": "available"}}},
@@ -35,7 +35,7 @@
   },
   "poll": {
     "send_poll": {"description": "Create a poll in a chat/group; returns the poll message ID.", "params": {"chat_jid": {"type": "str"}, "question": {"type": "str"}, "options": {"type": "List[str]"}, "selectable_count": {"type": "int", "default": 1}}},
-    "get_poll_results": {"description": "Tally votes for a poll created by this bridge (votes are captured from bridge events).", "params": {"poll_id": {"type": "str"}}},
+    "get_poll_results": {"description": "Show recorded poll totals; view=voters adds individual votes.", "params": {"poll_id": {"type": "str"}, "view": {"type": "str", "default": "summary"}}},
     "vote_in_poll": {"description": "Vote in a poll, choosing option names exactly as written in the poll.", "params": {"chat_jid": {"type": "str"}, "message_id": {"type": "str"}, "poll_creator_jid": {"type": "str"}, "options": {"type": "List[str]"}, "poll_from_me": {"type": "bool", "default": false}}}
   },
   "account_action": {
@@ -61,15 +61,15 @@
     "get_blocklist": {"description": "My blocklist.", "params": {}},
     "update_blocklist": {"description": "Block or unblock a contact. action: block|unblock.", "params": {"jid": {"type": "str"}, "action": {"type": "str"}}},
     "set_default_disappearing_timer": {"description": "Set the default disappearing-messages timer for new chats.", "params": {"seconds": {"type": "int"}}},
-    "get_recent_events": {"description": "Get recent events from the bridge.", "params": {"limit": {"type": "int", "default": 25}}}
+    "get_recent_events": {"description": "Get recent events, optionally by type and chat.", "params": {"limit": {"type": "int", "default": 25}, "type": {"type": "str", "default": ""}, "chat_jid": {"type": "str", "default": ""}}}
   },
   "group": {
-    "get_group_info": {"description": "Full group info including participants with phone numbers and admin flags.", "params": {"chat_jid": {"type": "str"}}},
+    "get_group_info": {"description": "Group summary; view=settings, admins or members adds detail.", "params": {"chat_jid": {"type": "str"}, "view": {"type": "str", "default": "summary"}}},
     "get_joined_groups": {"description": "All groups this number is a member of.", "params": {}},
     "join_group_with_invite": {"description": "Accept a direct group invite (not a public link).", "params": {"chat_jid": {"type": "str"}, "code": {"type": "str"}, "inviter": {"type": "str", "default": ""}, "expiration": {"type": "int", "default": 0}}},
     "remove_group_photo": {"description": "Remove a group's photo (admin action).", "params": {"chat_jid": {"type": "str"}}},
     "get_group_invite_link": {"description": "Get (or reset) a group's invite link.", "params": {"chat_jid": {"type": "str"}, "reset": {"type": "bool", "default": false}}},
-    "get_group_info_from_link": {"description": "Group info from an invite link (chat.whatsapp.com/...).", "params": {"link": {"type": "str"}}},
+    "get_group_info_from_link": {"description": "Group summary from an invite link; view=settings, admins or members.", "params": {"link": {"type": "str"}, "view": {"type": "str", "default": "summary"}}},
     "create_group": {"description": "Create a group (or community with is_parent) with admin options set at creation.", "params": {"name": {"type": "str"}, "participants": {"type": "List[str]"}, "is_announce": {"type": "bool", "default": false}, "is_locked": {"type": "bool", "default": false}, "join_approval": {"type": "bool", "default": false}, "member_add_mode": {"type": "str", "default": ""}, "disappearing_timer": {"type": "int", "default": 0}, "is_parent": {"type": "bool", "default": false}, "linked_parent_jid": {"type": "str", "default": ""}}},
     "leave_group": {"description": "Leave a group.", "params": {"chat_jid": {"type": "str"}}},
     "join_group_with_link": {"description": "Join a group from an invite link.", "params": {"link": {"type": "str"}}},

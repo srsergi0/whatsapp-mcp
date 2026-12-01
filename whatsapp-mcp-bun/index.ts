@@ -3,7 +3,9 @@ import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { z } from 'zod';
 import catalog from './actions.json';
 import { bridge } from './bridge';
-import { createHistoryTools, guardReply, resolveMessageId, type ReadState } from './history';
+import { createHistoryTools, guardReply, quoteFromHistory, resolveMessageId, type ReadState } from './history';
+import { findActions, type Action } from './action-help';
+import { actionOutput } from './action-output';
 import { startHttpServer } from './http';
 
 function createMcpServer() {
@@ -27,9 +29,10 @@ function createMcpServer() {
     });
   }
 
-  register('session_status', 'Check whether the local WhatsApp bridge is connected and logged in.', z.object({}), async () => {
+  register('session_status', 'Check whether the local WhatsApp bridge is connected and logged in.', z.object({ detail: z.boolean().default(false) }), async ({ detail }) => {
     const result = await bridge('action', { action: 'get_session_status' });
-    return result.data;
+    const status = result.data;
+    return detail ? status : { connected: status.connected, logged_in: status.logged_in };
   });
 
   for (const [name, tool] of Object.entries(createHistoryTools(seen))) {
@@ -43,9 +46,6 @@ function createMcpServer() {
     bool: z.boolean(),
     'List[str]': z.array(z.string()),
   };
-
-  type Param = { type: string; default?: unknown };
-  type Action = { description: string; params: Record<string, Param> };
 
   const groupDescriptions: Record<string, string> = {
     message_action: 'Send, edit or forward messages and media.',
@@ -62,10 +62,14 @@ function createMcpServer() {
     const schema = z.object({
       action: z.string().min(1).describe('Action name or help.'),
       params: z.record(z.string(), z.unknown()).default({}),
+      detail: z.boolean().default(false),
     });
-    register(group, groupDescriptions[group], schema, async ({ action, params }) => {
+    register(group, groupDescriptions[group], schema, async ({ action, params, detail }) => {
       if (action === 'help') {
         const selected = typeof params.action === 'string' ? params.action : undefined;
+        if (!selected && typeof params.query === 'string') {
+          return findActions(catalog, group, params.query);
+        }
         if (!selected) return names.join(', ');
         if (!Object.hasOwn(actions, selected)) throw new Error(`Unknown action: ${selected}`);
         return actions[selected];
@@ -79,8 +83,12 @@ function createMcpServer() {
         shape[key] = Object.hasOwn(param, 'default') ? type.default(param.default) : type;
       }
       const args = z.strictObject(shape).parse(params);
+      if (action === 'reply_with_quote') Object.assign(args, quoteFromHistory({
+        chat: args.chat_jid as string, id: args.quoted_message_id as string,
+        sender: args.quoted_sender as string, text: args.quoted_text as string,
+      }));
       const chat = typeof args.chat_jid === 'string' ? args.chat_jid : undefined;
-      for (const key of ['message_id', 'quoted_message_id', 'poll_id']) {
+      for (const key of ['message_id', 'poll_id']) {
         const value = args[key];
         if (typeof value === 'string') args[key] = resolveMessageId(value, chat);
       }
@@ -93,7 +101,7 @@ function createMcpServer() {
 
       const route = action === 'send_file' ? 'send' : action === 'download_media' ? 'download' : 'action';
       const result = await bridge(route, route === 'action' ? { action, params: args } : args);
-      return result.id ? { id: result.id, data: result.data } : result.data ?? result;
+      return actionOutput(action, result, args, detail);
     });
   }
 

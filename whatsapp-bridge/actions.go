@@ -8,8 +8,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -133,9 +131,9 @@ func groupInfoData(gi *types.GroupInfo) map[string]interface{} {
 		"created": gi.GroupCreated, "participant_count": gi.ParticipantCount,
 		"is_announce": gi.IsAnnounce, "is_locked": gi.IsLocked,
 		"is_ephemeral": gi.IsEphemeral, "disappearing_timer": gi.DisappearingTimer,
-		"member_add_mode": string(gi.MemberAddMode),
+		"member_add_mode":     string(gi.MemberAddMode),
 		"membership_approval": gi.IsJoinApprovalRequired,
-		"participants": parts,
+		"participants":        parts,
 	}
 }
 
@@ -153,26 +151,6 @@ func logEvent(evtType string, data map[string]interface{}) {
 	data["type"] = evtType
 	data["ts"] = time.Now().Format(time.RFC3339)
 	appendJSONL("store/events.jsonl", data)
-}
-
-func readJSONLTail(path string, limit int) []map[string]interface{} {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return []map[string]interface{}{}
-	}
-	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
-	out := []map[string]interface{}{}
-	start := 0
-	if len(lines) > limit {
-		start = len(lines) - limit
-	}
-	for _, ln := range lines[start:] {
-		var m map[string]interface{}
-		if json.Unmarshal([]byte(ln), &m) == nil {
-			out = append(out, m)
-		}
-	}
-	return out
 }
 
 // ---------- main dispatcher ----------
@@ -323,42 +301,24 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 			writeAction(w, true, "poll sent", nil, string(resp.ID))
 
 		case "get_poll_results":
-			pollID := pStr(p, "poll_id")
-			polls := readJSONLTail("store/polls.jsonl", 1000)
-			var poll map[string]interface{}
-			for _, pl := range polls {
-				if pl["id"] == pollID {
-					poll = pl
+			result, err := pollResults("store/polls.jsonl", "store/poll_votes.jsonl", pStr(p, "poll_id"), func(voter string) string {
+				jid, err := parseJID(voter)
+				if err != nil {
+					return voter
 				}
-			}
-			if poll == nil {
-				fail(fmt.Errorf("poll %s not found in local store (only polls created by this bridge are tracked)", pollID))
-				return
-			}
-			options, _ := poll["options"].([]interface{})
-			tally := map[string]int{}
-			voters := []map[string]interface{}{}
-			for _, v := range readJSONLTail("store/poll_votes.jsonl", 5000) {
-				if v["poll_id"] != pollID {
-					continue
-				}
-				selNames := []string{}
-				if sels, ok := v["selected_hashes"].([]interface{}); ok {
-					for _, h := range sels {
-						hs, _ := h.(string)
-						for _, o := range options {
-							os_, _ := o.(string)
-							sum := sha256.Sum256([]byte(os_))
-							if hex.EncodeToString(sum[:]) == hs {
-								selNames = append(selNames, os_)
-								tally[os_]++
-							}
-						}
+				jid = jid.ToNonAD()
+				if jid.Server == types.HiddenUserServer {
+					if pn, err := client.Store.GetAltJID(ctx, jid); err == nil && !pn.IsEmpty() {
+						jid = pn
 					}
 				}
-				voters = append(voters, map[string]interface{}{"voter": v["voter"], "selected": selNames, "ts": v["ts"]})
+				return jid.String()
+			})
+			if err != nil {
+				fail(err)
+				return
 			}
-			ok("poll results", map[string]interface{}{"poll": poll, "tally": tally, "voters": voters})
+			ok("poll results", result)
 
 		case "reply_with_quote":
 			chat, err := parseJID(pStr(p, "chat_jid"))
@@ -368,7 +328,11 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 			}
 			var participant types.JID
 			if s := pStr(p, "quoted_sender"); s != "" {
-				participant, _ = parseJID(s)
+				participant, err = parseJID(s)
+				if err != nil {
+					fail(err)
+					return
+				}
 			} else {
 				participant = chat
 			}
@@ -557,7 +521,6 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 				return
 			}
 			ok("group created", groupInfoData(gi))
-
 
 		case "get_sub_groups":
 			jid, err := parseJID(pStr(p, "chat_jid"))
@@ -1086,7 +1049,6 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 			}
 			ok("newsletter created", meta)
 
-
 		case "get_newsletter_messages":
 			jid, err := parseJID(pStr(p, "jid"))
 			if err != nil {
@@ -1196,7 +1158,6 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 				return
 			}
 			writeAction(w, true, "posted to newsletter", map[string]interface{}{"timestamp": resp.Timestamp}, string(resp.ID))
-
 
 		// ---------- app state (chat organisation) ----------
 		case "pin_chat":
@@ -1595,7 +1556,6 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 			}
 			ok("sticker pack", pack)
 
-
 		case "update_newsletter":
 			jid, err := parseJID(pStr(p, "jid"))
 			if err != nil {
@@ -1758,7 +1718,12 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 			if limit <= 0 {
 				limit = 50
 			}
-			ok("recent events", readJSONLTail("store/events.jsonl", limit))
+			rows, err := recentEvents("store/events.jsonl", min(limit, 100), pStr(p, "type"), pStr(p, "chat_jid"))
+			if err != nil {
+				fail(err)
+				return
+			}
+			ok("recent events", rows)
 
 		default:
 			writeAction(w, false, fmt.Sprintf("unknown action: %s", req.Action), nil, "")
