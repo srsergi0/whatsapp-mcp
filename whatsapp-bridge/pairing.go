@@ -13,9 +13,13 @@ import (
 
 	"github.com/mdp/qrterminal"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/store"
 )
 
-const apiPortFile = "store/api-port"
+const (
+	apiPortFile       = "store/api-port"
+	defaultDeviceName = "WhatsApp MCP"
+)
 
 var (
 	bridgeVersion    = "dev"
@@ -23,6 +27,37 @@ var (
 	shutdownCh       = make(chan struct{}, 1)
 	pairMgr          = &pairingManager{}
 )
+
+func parseSemverTuple(raw string) [3]uint32 {
+	v := strings.TrimPrefix(strings.TrimSpace(raw), "v")
+	if idx := strings.IndexAny(v, "-+"); idx >= 0 {
+		v = v[:idx]
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) < 3 {
+		return [3]uint32{0, 3, 1}
+	}
+	var out [3]uint32
+	for i := 0; i < 3; i++ {
+		n, err := strconv.ParseUint(parts[i], 10, 32)
+		if err != nil {
+			return [3]uint32{0, 3, 1}
+		}
+		out[i] = uint32(n)
+	}
+	return out
+}
+
+// configureDeviceProps sets the linked-device name shown in WhatsApp -> Linked Devices
+// (overriding whatsmeow's default "whatsmeow"). Takes effect when pairing a device.
+func configureDeviceProps() string {
+	name := strings.TrimSpace(os.Getenv("WHATSAPP_DEVICE_NAME"))
+	if name == "" {
+		name = defaultDeviceName
+	}
+	store.SetOSInfo(name, parseSemverTuple(bridgeVersion))
+	return name
+}
 
 func requestGracefulShutdown() {
 	select {

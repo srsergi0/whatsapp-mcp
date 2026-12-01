@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"go.mau.fi/whatsmeow/store"
 )
 
 func TestBindLocalListenerAutoFallback(t *testing.T) {
@@ -47,5 +49,32 @@ func TestWritePortFile(t *testing.T) {
 func TestDigitsOnly(t *testing.T) {
 	if got := digitsOnly("+51 987-654-321"); got != "51987654321" {
 		t.Fatalf("expected 51987654321, got %q", got)
+	}
+}
+
+func TestParseSemverTuple(t *testing.T) {
+	if got := parseSemverTuple("v1.2.3"); got != [3]uint32{1, 2, 3} {
+		t.Fatalf("expected [1 2 3], got %v", got)
+	}
+	if got := parseSemverTuple("dev"); got != [3]uint32{0, 3, 1} {
+		t.Fatalf("expected fallback [0 3 1], got %v", got)
+	}
+}
+
+func TestConfigureDeviceProps(t *testing.T) {
+	t.Setenv("WHATSAPP_DEVICE_NAME", "")
+	if got := configureDeviceProps(); got != "WhatsApp MCP" {
+		t.Fatalf("expected default device name WhatsApp MCP, got %q", got)
+	}
+	if got := store.DeviceProps.GetOs(); got != "WhatsApp MCP" {
+		t.Fatalf("expected DeviceProps.Os WhatsApp MCP, got %q", got)
+	}
+
+	t.Setenv("WHATSAPP_DEVICE_NAME", "Custom MCP")
+	if got := configureDeviceProps(); got != "Custom MCP" {
+		t.Fatalf("expected custom device name Custom MCP, got %q", got)
+	}
+	if got := store.DeviceProps.GetOs(); got != "Custom MCP" {
+		t.Fatalf("expected DeviceProps.Os Custom MCP, got %q", got)
 	}
 }
