@@ -4,8 +4,10 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const bridgeDir = fileURLToPath(new URL('../whatsapp-bridge', import.meta.url));
-const bridgeBinary = join(bridgeDir, process.platform === 'win32' ? 'whatsapp-bridge.exe' : 'whatsapp-bridge');
+export const repoDir = fileURLToPath(new URL('..', import.meta.url));
+export const bridgeDir = join(repoDir, 'whatsapp-bridge');
+export const bridgeBinary = join(bridgeDir, process.platform === 'win32' ? 'whatsapp-bridge.exe' : 'whatsapp-bridge');
+export const proxyBinary = join(bridgeDir, process.platform === 'win32' ? 'whatsapp-mcp-proxy.exe' : 'whatsapp-mcp-proxy');
 
 export const storeDir = process.env.WHATSAPP_STORE_DIR
   ?? join(bridgeDir, 'store');
@@ -15,7 +17,12 @@ if (explicitPort !== undefined && (!Number.isInteger(explicitPort) || explicitPo
   throw new Error('WHATSAPP_BRIDGE_PORT must be a port between 1 and 65535');
 }
 
-async function resolvePort(): Promise<number> {
+let updateBarrier: Promise<unknown> | null = null;
+export function setUpdateBarrier(promise: Promise<unknown> | null) {
+  updateBarrier = promise;
+}
+
+export async function resolvePort(): Promise<number> {
   if (explicitPort !== undefined) return explicitPort;
   try {
     const raw = (await readFile(join(storeDir, 'api-port'), 'utf8')).trim();
@@ -39,7 +46,7 @@ function isBridgeOfflineError(error: unknown): boolean {
   return msg.includes('unable to connect') || msg.includes('connection refused') || msg.includes('fetch failed') || msg.includes('econnrefused');
 }
 
-async function isBridgeAlive(): Promise<boolean> {
+export async function isBridgeAlive(): Promise<boolean> {
   try {
     const [port, token] = await Promise.all([resolvePort(), readToken()]);
     const response = await fetch(`http://127.0.0.1:${port}/api/action`, {
@@ -54,9 +61,33 @@ async function isBridgeAlive(): Promise<boolean> {
   }
 }
 
+export async function stopBridgeGracefully(timeoutMs = 5_000): Promise<boolean> {
+  if (!(await isBridgeAlive())) return true;
+  try {
+    const [port, token] = await Promise.all([resolvePort(), readToken()]);
+    await fetch(`http://127.0.0.1:${port}/api/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ action: 'shutdown' }),
+      signal: AbortSignal.timeout(2_000),
+    }).catch(() => undefined);
+  } catch {
+    return false;
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!(await isBridgeAlive())) {
+      await Bun.sleep(250);
+      return true;
+    }
+    await Bun.sleep(200);
+  }
+  return !(await isBridgeAlive());
+}
+
 let startingBridge: Promise<void> | null = null;
 
-async function ensureBridgeRunning(): Promise<void> {
+export async function ensureBridgeRunning(): Promise<void> {
   if (process.env.WHATSAPP_AUTO_START_BRIDGE === '0') {
     throw new Error('WhatsApp bridge is not running. Start whatsapp-bridge and retry.');
   }
@@ -112,6 +143,9 @@ async function sendBridgeRequest(route: string, body: unknown) {
 }
 
 export async function bridge(route: string, body: unknown) {
+  if (updateBarrier) {
+    await updateBarrier.catch(() => undefined);
+  }
   try {
     return await sendBridgeRequest(route, body);
   } catch (error) {

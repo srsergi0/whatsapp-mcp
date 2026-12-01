@@ -49,6 +49,17 @@ El instalador:
 - Omitir el registro automático en agentes: `-NoRegister` (Windows) / `--no-register` (macOS/Linux)
 - Filtrar en qué agentes registrar: `WHATSAPP_MCP_AGENTS=codex,claude,antigravity`
 - Desactivar el autoarranque del puente (si prefieres gestionarlo manualmente): `WHATSAPP_AUTO_START_BRIDGE=0`
+- Desactivar la auto-actualización en segundo plano: `WHATSAPP_AUTO_UPDATE=0` (intervalo por defecto: `WHATSAPP_UPDATE_INTERVAL_HOURS=6`)
+
+## Auto-actualización
+
+El servidor MCP revisa automáticamente si hay un nuevo Release en GitHub (cada 6 horas en segundo plano, sin bloquear el arranque). Cuando detecta una versión más nueva:
+1. Actualiza el repositorio local (solo si no tienes cambios sin commit) y las dependencias de Bun.
+2. Descarga los nuevos binarios precompilados, verifica su SHA-256, detiene limpiamente el puente en ejecución, reemplaza los binarios conservando `whatsapp-bridge/store/` y vuelve a arrancar el puente.
+
+También puedes comprobar o forzar una actualización en cualquier momento:
+- Desde el chat del agente: llama a `session_update` (o `session_update(check_only=true)` / `session_update(force=true)`).
+- Desde terminal: `cd whatsapp-mcp-bun && bun run update`.
 
 ## Vincular WhatsApp (código numérico recomendado)
 

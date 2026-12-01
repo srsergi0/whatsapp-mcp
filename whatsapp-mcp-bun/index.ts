@@ -7,6 +7,7 @@ import { createHistoryTools, guardReply, quoteFromHistory, resolveMessageId, typ
 import { findActions, type Action } from './action-help';
 import { actionOutput } from './action-output';
 import { startHttpServer } from './http';
+import { performUpdate, readInstalledVersion, readUpdateState, scheduleAutoUpdate } from './updater';
 
 function createMcpServer() {
   const seen: ReadState = new Map();
@@ -32,7 +33,13 @@ function createMcpServer() {
   register('session_status', 'Check whether the local WhatsApp bridge is connected and logged in. Auto-starts the local bridge if needed.', z.object({ detail: z.boolean().default(false) }), async ({ detail }) => {
     const result = await bridge('action', { action: 'get_session_status' });
     const status = result.data;
-    if (detail) return status;
+    if (detail) {
+      return {
+        ...status,
+        installed_version: readInstalledVersion(),
+        update_state: readUpdateState(),
+      };
+    }
     if (status.logged_in) return { connected: status.connected, logged_in: status.logged_in };
     const compact: Record<string, unknown> = {
       connected: status.connected,
@@ -45,6 +52,16 @@ function createMcpServer() {
     if (status.last_error) compact.last_error = status.last_error;
     return compact;
   });
+
+  register(
+    'session_update',
+    'Check for or apply updates to WhatsApp MCP (code + SHA-256 verified precompiled bridge binaries) from GitHub Releases while preserving your WhatsApp session.',
+    z.object({
+      check_only: z.boolean().default(false).describe('Only check if a newer release is available without installing.'),
+      force: z.boolean().default(false).describe('Re-download and reinstall the latest release even if already up to date.'),
+    }),
+    async ({ check_only, force }) => performUpdate({ checkOnly: check_only, force }),
+  );
 
   register(
     'session_pair',
@@ -133,6 +150,8 @@ function createMcpServer() {
 
   return server;
 }
+
+scheduleAutoUpdate();
 
 if (process.argv.includes('--http')) {
   startHttpServer(createMcpServer);

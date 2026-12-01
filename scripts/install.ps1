@@ -84,7 +84,12 @@ function Install-PrecompiledBridge {
     }
 
     $archiveName = "whatsapp-mcp-bridge-windows-amd64.zip"
+    $resolvedTag = $Version
     if ($Version -eq "latest") {
+        try {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoSlug/releases/latest" -Headers @{ "User-Agent" = "whatsapp-mcp-whatsmeow-installer" } -UseBasicParsing
+            if ($rel.tag_name) { $resolvedTag = $rel.tag_name }
+        } catch {}
         $baseUrl = "https://github.com/$RepoSlug/releases/latest/download"
     } else {
         $baseUrl = "https://github.com/$RepoSlug/releases/download/$Version"
@@ -121,6 +126,11 @@ function Install-PrecompiledBridge {
             if (Test-Path $binPath) {
                 Unblock-File -Path $binPath -ErrorAction SilentlyContinue
             }
+        }
+        if ($resolvedTag -and $resolvedTag -ne "latest") {
+            $storePath = Join-Path $bridgeDir "store"
+            New-Item -ItemType Directory -Force -Path $storePath | Out-Null
+            Set-Content -Path (Join-Path $storePath "installed-version") -Value $resolvedTag -Encoding ascii
         }
         return (Test-Path (Join-Path $bridgeDir "whatsapp-bridge.exe"))
     } catch {

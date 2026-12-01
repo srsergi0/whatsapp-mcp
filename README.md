@@ -5,6 +5,7 @@ Consulta las [herramientas disponibles](docs/FUNCTIONS.md).
 
 - **Sin Go ni compilador C:** binarios precompilados con verificación SHA-256 en [GitHub Releases](https://github.com/srsergi0/whatsapp-mcp-whatsmeow/releases) (Windows x64, macOS arm64/amd64, Linux amd64/arm64).
 - **Sin terminales abiertas ni conflictos de puerto:** el MCP arranca el puente local automáticamente en segundo plano y elige un puerto libre si `8080` está ocupado.
+- **Auto-actualización integrada:** comprueba nuevos Releases en segundo plano (cada 6h) y actualiza código + binarios precompilados verificados con SHA-256 sin perder tu sesión (`whatsapp-bridge/store/`). También puedes actualizar al instante con la herramienta `session_update`.
 - **Vinculación por código de 8 dígitos desde el chat:** usa `session_pair(phone="...")` para vincular con tu número (preferido sobre QR para evitar problemas de visualización en terminal/chat; `method="qr"` queda como alternativa opcional).
 
 ## Instala con un agente de IA

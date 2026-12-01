@@ -179,9 +179,10 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 
 		case "get_session_status":
 			data := map[string]interface{}{
-				"connected":   client.IsConnected(),
-				"logged_in":   client.IsLoggedIn(),
-				"bridge_port": activeBridgePort,
+				"connected":      client.IsConnected(),
+				"logged_in":      client.IsLoggedIn(),
+				"bridge_port":    activeBridgePort,
+				"bridge_version": bridgeVersion,
 			}
 			if client.Store.ID != nil {
 				data["own_jid"] = client.Store.ID.String()
@@ -195,6 +196,10 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 				}
 			}
 			ok("session status", data)
+
+		case "shutdown":
+			ok("shutting down bridge", map[string]interface{}{"bridge_version": bridgeVersion})
+			requestGracefulShutdown()
 
 		case "start_pairing":
 			if client.IsLoggedIn() {

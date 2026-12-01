@@ -47,9 +47,10 @@ jobs:
         env:
           GOOS: linux
           GOARCH: ${{ matrix.arch }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           mkdir -p ../dist/stage
-          CGO_ENABLED=1 go build -mod=readonly -trimpath -ldflags="-s -w" \
+          CGO_ENABLED=1 go build -mod=readonly -trimpath -ldflags="-s -w -X main.bridgeVersion=${RELEASE_TAG}" \
             -o ../dist/stage/whatsapp-bridge .
           CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags="-s -w" \
             -o ../dist/stage/whatsapp-mcp-proxy ./cmd/mcp-proxy
@@ -84,13 +85,15 @@ jobs:
 
       - name: Build darwin/arm64 and darwin/amd64
         working-directory: whatsapp-bridge
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           build_arch() {
             local arch="$1" cc="$2"
             local stage="../dist/stage-${arch}"
             mkdir -p "$stage"
             GOOS=darwin GOARCH="$arch" CGO_ENABLED=1 CC="$cc" \
-              go build -mod=readonly -trimpath -ldflags="-s -w" \
+              go build -mod=readonly -trimpath -ldflags="-s -w -X main.bridgeVersion=${RELEASE_TAG}" \
               -o "$stage/whatsapp-bridge" .
             GOOS=darwin GOARCH="$arch" CGO_ENABLED=0 \
               go build -mod=readonly -trimpath -ldflags="-s -w" \
@@ -156,10 +159,11 @@ jobs:
           GOOS: windows
           GOARCH: amd64
           CC: gcc
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           New-Item -ItemType Directory -Force -Path ..\dist\stage | Out-Null
           $env:CGO_ENABLED = "1"
-          go build -mod=readonly -trimpath -ldflags="-s -w" `
+          go build -mod=readonly -trimpath -ldflags="-s -w -X main.bridgeVersion=$env:RELEASE_TAG" `
             -o ..\dist\stage\whatsapp-bridge.exe .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

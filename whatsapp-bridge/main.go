@@ -963,10 +963,14 @@ func main() {
 	exitChan := make(chan os.Signal, 1)
 	signal.Notify(exitChan, syscall.SIGINT, syscall.SIGTERM)
 
-	fmt.Printf("REST server is running on 127.0.0.1:%d. Press Ctrl+C to disconnect and exit.\n", boundPort)
+	fmt.Printf("REST server is running on 127.0.0.1:%d (version %s). Press Ctrl+C to disconnect and exit.\n", boundPort, bridgeVersion)
 
-	// Wait for termination signal
-	<-exitChan
+	// Wait for termination signal or authenticated local shutdown request (used by auto-updater)
+	select {
+	case <-exitChan:
+	case <-shutdownCh:
+		time.Sleep(150 * time.Millisecond)
+	}
 
 	fmt.Println("Disconnecting...")
 	client.Disconnect()

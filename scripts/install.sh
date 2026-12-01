@@ -137,10 +137,12 @@ verify_sha256() {
 }
 
 download_prebuilt() {
-  local platform archive base_url tmp_dl expected
+  local platform archive base_url tmp_dl expected resolved_tag
   platform="$(detect_platform)" || return 1
   archive="whatsapp-mcp-bridge-${platform}.tar.gz"
+  resolved_tag="$VERSION"
   if [[ "$VERSION" == "latest" ]]; then
+    resolved_tag="$(curl -fsSL -H 'User-Agent: whatsapp-mcp-whatsmeow-installer' "https://api.github.com/repos/${REPO_SLUG}/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
     base_url="https://github.com/${REPO_SLUG}/releases/latest/download"
   else
     base_url="https://github.com/${REPO_SLUG}/releases/download/${VERSION}"
@@ -163,6 +165,10 @@ download_prebuilt() {
   chmod +x "$REPO_ROOT/whatsapp-bridge/whatsapp-bridge" "$REPO_ROOT/whatsapp-bridge/whatsapp-mcp-proxy"
   if [[ "$(uname -s)" == "Darwin" ]] && command -v xattr >/dev/null 2>&1; then
     xattr -d com.apple.quarantine "$REPO_ROOT/whatsapp-bridge/whatsapp-bridge" "$REPO_ROOT/whatsapp-bridge/whatsapp-mcp-proxy" 2>/dev/null || true
+  fi
+  if [[ -n "$resolved_tag" && "$resolved_tag" != "latest" ]]; then
+    mkdir -p "$REPO_ROOT/whatsapp-bridge/store"
+    printf '%s\n' "$resolved_tag" > "$REPO_ROOT/whatsapp-bridge/store/installed-version"
   fi
   return 0
 }

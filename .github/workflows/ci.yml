@@ -43,8 +43,14 @@ jobs:
         working-directory: whatsapp-mcp-bun
         run: bun install --frozen-lockfile
 
+      - name: Run Bun unit tests
+        working-directory: whatsapp-mcp-bun
+        run: bun test
+
       - name: Verify MCP stdio handshake
         working-directory: whatsapp-mcp-bun
+        env:
+          WHATSAPP_AUTO_UPDATE: "0"
         run: |
           printf '%s\n%s\n%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"1.0"}}}' \

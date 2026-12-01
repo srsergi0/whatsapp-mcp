@@ -18,9 +18,18 @@ import (
 const apiPortFile = "store/api-port"
 
 var (
+	bridgeVersion    = "dev"
 	activeBridgePort int
+	shutdownCh       = make(chan struct{}, 1)
 	pairMgr          = &pairingManager{}
 )
+
+func requestGracefulShutdown() {
+	select {
+	case shutdownCh <- struct{}{}:
+	default:
+	}
+}
 
 // bindLocalListener binds to 127.0.0.1. When explicitPort > 0 it binds strictly
 // to that port; otherwise it tries 8080..8099 and finally an ephemeral port.

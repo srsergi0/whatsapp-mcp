@@ -1,6 +1,6 @@
 {
   "name": "whatsapp-mcp-whatsmeow",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -8,7 +8,9 @@
   },
   "scripts": {
     "start": "bun index.ts",
-    "start:http": "bun index.ts --http"
+    "start:http": "bun index.ts --http",
+    "update": "bun updater.ts",
+    "test": "bun test"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0",
