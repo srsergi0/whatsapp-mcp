@@ -15,11 +15,7 @@ versión compatible para tu usuario si hace falta.
 ./scripts/install.sh
 ```
 
-En Windows, instala Bun desde PowerShell con
-`irm https://bun.com/install.ps1 | iex`, Go 1.26+ y un compilador C compatible
-con CGO. Desde `whatsapp-bridge`, ejecuta
-`go build -mod=readonly -o whatsapp-bridge.exe .` con CGO habilitado.
-Desde `whatsapp-mcp-bun`, ejecuta `bun install --frozen-lockfile`.
+Windows tiene su propia secuencia de [instalación desde PowerShell](#windows-x64).
 
 ## Vincular y arrancar el puente
 
@@ -30,9 +26,6 @@ Para generar un código por teléfono, usa el número en formato internacional.
 ```sh
 PAIR_PHONE=519XXXXXXXX ./scripts/start-bridge.sh
 ```
-
-En Windows, inicia `./whatsapp-bridge.exe` desde `whatsapp-bridge`. Para usar
-un código, configura `$env:PAIR_PHONE` antes de iniciar el ejecutable.
 
 Deja el puente en ejecución. Su API escucha en `127.0.0.1:8080` y usa un token
 que genera en `whatsapp-bridge/store/api-token`. Usa el mismo
@@ -49,3 +42,80 @@ Abre un chat nuevo si Codex todavía muestra el registro anterior. Comprueba
 `session_status` y confirma que `connected` y `logged_in` estén en `true`
 después de vincular el teléfono. Si el estado indica que el puente está caído,
 comprueba que siga en ejecución y que ambos procesos usen el mismo puerto.
+
+
+## Windows x64
+
+### Instalar los requisitos
+
+Abre PowerShell. Instala [Git para Windows](https://git-scm.com/install/windows)
+y [Go 1.26 o posterior](https://go.dev/dl/) si faltan, y vuelve a abrir
+PowerShell para que encuentre los ejecutables.
+
+```powershell
+git --version
+go version
+```
+
+Si Bun falta o es anterior a 1.4.4, instala la versión estable con
+el [instalador oficial](https://bun.com/docs/installation).
+
+```powershell
+irm https://bun.com/install.ps1 | iex
+& "$env:USERPROFILE\.bun\bin\bun.exe" --version
+```
+
+Para compilar SQLite, instala [MSYS2](https://www.msys2.org/) y abre
+**MSYS2 UCRT64** desde el menú Inicio. Instala GCC en esa terminal.
+
+```sh
+pacman -S --needed mingw-w64-ucrt-x86_64-gcc
+```
+
+### Compilar y registrar
+
+Vuelve a PowerShell y ejecuta estos comandos desde tu carpeta de proyectos.
+Ajusta `C:\msys64` si instalaste MSYS2 en otra ruta.
+
+```powershell
+git clone https://github.com/srsergi0/whatsapp-mcp-whatsmeow.git
+Set-Location whatsapp-mcp-whatsmeow
+$repo = (Get-Location).Path
+
+$bun = (Get-Command bun.exe -ErrorAction SilentlyContinue).Source
+if (-not $bun) { $bun = Join-Path $env:USERPROFILE '.bun\bin\bun.exe' }
+& $bun --version
+
+$env:Path = "C:\msys64\ucrt64\bin;$env:Path"
+$env:CC = 'gcc'
+$env:CGO_ENABLED = '1'
+gcc --version
+
+Set-Location (Join-Path $repo 'whatsapp-bridge')
+go build -mod=readonly -o whatsapp-bridge.exe .
+
+Set-Location (Join-Path $repo 'whatsapp-mcp-bun')
+& $bun install --frozen-lockfile
+$entry = Join-Path $repo 'whatsapp-mcp-bun\index.ts'
+codex mcp add whatsapp-whatsmeow -- "$bun" "$entry"
+```
+
+Si `bun --version` sigue mostrando una versión anterior a 1.4.4,
+asigna a `$bun` la ruta del ejecutable que instalaste y vuelve a comprobarla.
+
+### Vincular y verificar
+
+Vuelve a la carpeta del puente y ejecútalo con esa carpeta como directorio
+de trabajo. Si aún falta vincular la cuenta, escanea el QR desde
+**WhatsApp → Dispositivos vinculados → Vincular un dispositivo**.
+
+```powershell
+Set-Location (Join-Path $repo 'whatsapp-bridge')
+.\whatsapp-bridge.exe
+```
+
+Para vincular por número, configura `$env:PAIR_PHONE` con tu número
+internacional antes de iniciar el ejecutable. Introduce en el teléfono el
+código que aparece en la terminal. Conserva la terminal abierta y, desde un
+chat nuevo en Codex, ejecuta `session_status` y comprueba que `connected`
+y `logged_in` estén en `true`.
