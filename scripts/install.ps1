@@ -7,6 +7,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 if ($env:WHATSAPP_BUILD_FROM_SOURCE -eq "1") { $FromSource = $true }
 
 function Test-BunVersion {
@@ -72,8 +73,9 @@ function Resolve-RepoRoot {
 function Install-PrecompiledBridge {
     param([string]$RepoRoot)
 
-    $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
-    if ($arch -ne "x64" -and $arch -ne "amd64") {
+    $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    $arch = "$arch".ToLowerInvariant()
+    if ($arch -ne "amd64" -and $arch -ne "x64") {
         Write-Warning "No precompiled Windows binary for architecture '$arch'."
         return $false
     }
