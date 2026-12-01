@@ -7,7 +7,8 @@
     "bun": ">=1.4.4"
   },
   "scripts": {
-    "start": "bun index.ts"
+    "start": "bun index.ts",
+    "start:http": "bun index.ts --http"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0",

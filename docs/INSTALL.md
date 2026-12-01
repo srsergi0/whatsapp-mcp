@@ -122,3 +122,29 @@ internacional antes de iniciar el ejecutable. Introduce en el teléfono el
 código que aparece en la terminal. Conserva la terminal abierta y, desde un
 chat nuevo en Codex, ejecuta `session_status` y comprueba que `connected`
 y `logged_in` estén en `true`.
+
+## Compartir un proceso Bun entre chats
+
+Deja el puente Go en ejecución y arranca una instancia del servidor MCP en
+modo HTTP desde la carpeta del repositorio.
+
+```sh
+bun whatsapp-mcp-bun/index.ts --http
+```
+
+El servidor escucha en `127.0.0.1:3939` y guarda su token en
+`whatsapp-bridge/store/mcp-token`. Si cambias `WHATSAPP_MCP_PORT`, usa ese
+mismo puerto en la URL de Codex.
+
+En el archivo `config.toml` de Codex, registra el endpoint local. Si ya
+tienes una entrada con ese nombre, reemplaza su configuración de stdio por
+este bloque. Sustituye el marcador por el contenido del archivo del token.
+
+```toml
+[mcp_servers.whatsapp]
+url = "http://127.0.0.1:3939/mcp"
+http_headers = { Authorization = "Bearer <token-local>" }
+```
+
+Abre un chat nuevo y verifica `session_status`. Cada chat conserva su
+propia sesión de protocolo y comparte el mismo proceso Bun y el mismo puente.
