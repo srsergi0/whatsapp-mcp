@@ -7,8 +7,8 @@ Codes expire fast. Restart the bridge and enter the new code immediately.
 On the phone use **Link with phone number instead**, not the QR scanner.
 
 **`405` / outdated client errors at login**
-WhatsApp raised the minimum client version. Update the vendored whatsmeow
-in `third_party/whatsmeow` to a newer commit (keep `zz_local_ext.go`),
+WhatsApp raised the minimum client version. Update `go.mau.fi/whatsmeow` in
+`whatsapp-bridge` (`go get go.mau.fi/whatsmeow@latest && go mod tidy`),
 rebuild, and pair again.
 
 **It asks to pair again after days/weeks**

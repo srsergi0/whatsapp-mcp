@@ -22,7 +22,7 @@ SOFTWARE.
 
 ---
 
-Third-party components (their licenses apply and are included in place):
-- whatsmeow (third_party/whatsmeow/) — Mozilla Public License 2.0
+Third-party components (their licenses apply):
+- whatsmeow (go.mau.fi/whatsmeow) — Mozilla Public License 2.0
 - whatsapp-mcp-server/whatsapp.py and the original server skeleton are derived
   from lharries/whatsapp-mcp — MIT License

@@ -1562,7 +1562,7 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 				fail(err)
 				return
 			}
-			meta, err := client.UpdateNewsletter(ctx, jid, whatsmeow.UpdateNewsletterParams{
+			meta, err := updateNewsletter(ctx, client, jid, updateNewsletterParams{
 				Name: pStr(p, "name"), Description: pStr(p, "description"),
 			})
 			if err != nil {
@@ -1577,7 +1577,7 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 				fail(err)
 				return
 			}
-			raw, err := client.GetNewsletterSubscribers(ctx, jid, pInt(p, "count"))
+			raw, err := getNewsletterSubscribers(ctx, client, jid, pInt(p, "count"))
 			if err != nil {
 				fail(err)
 				return
@@ -1587,7 +1587,7 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 			ok("newsletter subscribers", v)
 
 		case "get_recommended_newsletters":
-			raw, err := client.GetRecommendedNewsletters(ctx, pStrList(p, "country_codes"), pInt(p, "limit"))
+			raw, err := getRecommendedNewsletters(ctx, client, pStrList(p, "country_codes"), pInt(p, "limit"))
 			if err != nil {
 				fail(err)
 				return
