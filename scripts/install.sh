@@ -18,6 +18,7 @@ check_bun "$bun_bin"
 
 command -v go >/dev/null || { echo "Go 1.26+ is required to build the bridge (https://go.dev/dl/)" >&2; exit 1; }
 (cd whatsapp-bridge && CGO_ENABLED=1 go build -mod=readonly -o whatsapp-bridge .)
+(cd whatsapp-bridge && CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags="-s -w" -o whatsapp-mcp-proxy ./cmd/mcp-proxy)
 (cd whatsapp-mcp-bun && "$bun_bin" install --frozen-lockfile)
 
 printf 'Bun: %s\n' "$bun_bin"

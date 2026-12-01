@@ -12,6 +12,8 @@ bridge.log
 # Binaries
 whatsapp-bridge/whatsapp-bridge
 whatsapp-bridge/whatsapp-bridge-*
+/whatsapp-bridge/whatsapp-mcp-proxy
+/whatsapp-bridge/whatsapp-mcp-proxy.exe
 
 # Editors / OS
 .vscode/

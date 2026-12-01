@@ -148,3 +148,32 @@ http_headers = { Authorization = "Bearer <token-local>" }
 
 Abre un chat nuevo y verifica `session_status`. Cada chat conserva su
 propia sesión de protocolo y comparte el mismo proceso Bun y el mismo puente.
+
+### Usar Claude Desktop y Codex a la vez
+
+Con el servidor compartido en marcha, agrega esta entrada a `mcpServers`
+en el archivo local `claude_desktop_config.json` de Claude Desktop.
+
+```json
+{
+  "mcpServers": {
+    "whatsapp": {
+      "command": "/ruta/al/repo/whatsapp-bridge/whatsapp-mcp-proxy",
+      "args": [
+        "--token-file",
+        "/ruta/al/repo/whatsapp-bridge/store/mcp-token"
+      ]
+    }
+  }
+}
+```
+
+En macOS y Linux, `./scripts/install.sh` compila el adaptador. En Windows,
+desde `whatsapp-bridge`, ejecuta
+`go build -mod=readonly -trimpath -ldflags="-s -w" -o whatsapp-mcp-proxy.exe ./cmd/mcp-proxy`
+y apunta `command` a ese archivo. Usa `--port` si cambiaste el puerto
+HTTP compartido. Reinicia Claude Desktop y verifica `session_status`.
+
+El adaptador lee el token de su archivo y reenvía por HTTP local las
+peticiones stdio de Claude Desktop. Codex y Claude Desktop mantienen sus
+propias sesiones MCP sobre el mismo proceso Bun y el mismo puente Go.
