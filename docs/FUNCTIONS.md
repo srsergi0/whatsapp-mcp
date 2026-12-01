@@ -15,3 +15,30 @@ En una herramienta agrupada, llama con `action: "help"` para listar sus
 acciones. Añade `params: {"action":"vote_in_poll"}` para ver los parámetros
 de esa acción en `poll`. El [catálogo](../whatsapp-mcp-bun/actions.json)
 contiene el esquema completo.
+
+## Buscar mensajes
+
+Usa `get_messages` con `chat_jid` (nombre, teléfono o JID), `sender`
+(nombre, teléfono, JID o `me`), `query`, `after`, `before`,
+`media_type` o `filename`. Puedes combinar filtros.
+
+```json
+{"chat_jid":"Equipo","sender":"Ana","query":"catálogo","after":"2026-12-01"}
+```
+
+Las fechas sin hora se interpretan en la zona del servidor.
+`before` incluye el día completo cuando recibe una fecha. Si hay varios
+chats con el mismo nombre, usa el JID que corresponda.
+
+## Reutilizar IDs y leer solo lo nuevo
+
+- Reutiliza los `#ID` impresos en el historial al citar, reaccionar,
+  editar, descargar o consultar un mensaje. Si el sufijo coincide con
+  varios mensajes, añade el chat o usa más caracteres del ID.
+- Después de leer un chat, llama con `unseen_only: true` para obtener
+  solo los mensajes nuevos desde la última lectura de ese cliente.
+- Para empezar en un mensaje concreto, usa `after_message_id` con el
+  chat y un ID corto o completo.
+- `get_messages` e `inbox` devuelven texto compacto por defecto. Usa
+  `format: "json"` para datos estructurados. `get_messages` acepta
+  `max_chars: 0` para leer el texto completo en formato compacto.
