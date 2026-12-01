@@ -221,7 +221,15 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 					"method":       "pairing_code",
 					"phone":        digitsOnly(phone),
 					"pairing_code": code,
-					"instructions": "Open WhatsApp -> Linked devices -> Link a device -> Link with phone number instead, and enter this code immediately.",
+					"instructions": "Open WhatsApp -> Linked devices -> Link a device -> Link with phone number instead, and enter this 8-digit code immediately.",
+				})
+				return
+			}
+			if pStr(p, "method") != "qr" {
+				ok("phone required for pairing code", map[string]interface{}{
+					"needs_phone":  true,
+					"logged_in":    false,
+					"instructions": "Ask the user for their WhatsApp phone number in international format (digits only, e.g. 519XXXXXXXX) and call session_pair with phone. Pass method='qr' only if the user explicitly requests a QR code.",
 				})
 				return
 			}

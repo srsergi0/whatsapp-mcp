@@ -38,8 +38,8 @@ function createMcpServer() {
       connected: status.connected,
       logged_in: status.logged_in,
       needs_pairing: true,
+      next_step: 'Ask the user for their international phone number (e.g. 519XXXXXXXX) and call session_pair(phone="...") to generate an 8-digit pairing code.',
     };
-    if (status.qr_ascii) compact.qr_ascii = status.qr_ascii;
     if (status.pairing_code) compact.pairing_code = status.pairing_code;
     if (status.pairing_phone) compact.pairing_phone = status.pairing_phone;
     if (status.last_error) compact.last_error = status.last_error;
@@ -48,12 +48,15 @@ function createMcpServer() {
 
   register(
     'session_pair',
-    'Link WhatsApp directly from chat (auto-starts the bridge if needed). Without phone returns a live QR code; with international phone digits (e.g. 519XXXXXXXX) returns an 8-digit pairing code.',
+    'Link WhatsApp directly from chat (auto-starts the bridge if needed). Pairing code is the preferred default: ask the user for their international phone number (e.g. 519XXXXXXXX) and pass phone to get an 8-digit code. Only pass method="qr" if the user explicitly asks for a QR code.',
     z.object({
-      phone: z.string().min(7).optional().describe('Optional international phone number (e.g. 519XXXXXXXX) to pair with an 8-digit code instead of QR.'),
+      phone: z.string().min(7).optional().describe('International phone number with country code (e.g. 519XXXXXXXX) to generate an 8-digit pairing code (preferred).'),
+      method: z.enum(['code', 'qr']).default('code').describe('Pairing method. Keep "code" (default, recommended); use "qr" only if explicitly requested.'),
     }),
-    async ({ phone }) => {
-      const result = await bridge('action', { action: 'start_pairing', params: phone ? { phone } : {} });
+    async ({ phone, method }) => {
+      const params: Record<string, unknown> = { method };
+      if (phone) params.phone = phone;
+      const result = await bridge('action', { action: 'start_pairing', params });
       return result.data;
     },
   );

@@ -935,16 +935,20 @@ func main() {
 		return
 	}
 
-	// Connect to WhatsApp or start pairing flow
+	// Connect to WhatsApp or wait for in-chat pairing (pairing code preferred)
 	if client.Store.ID == nil {
 		if pairPhone := os.Getenv("PAIR_PHONE"); pairPhone != "" {
 			if _, err := pairMgr.requestPairingCode(client, pairPhone); err != nil {
 				logger.Errorf("Failed to request pairing code: %v", err)
 			}
-		} else {
+		} else if os.Getenv("PAIR_QR") == "1" {
 			if err := pairMgr.startQR(client, true); err != nil {
 				logger.Errorf("Failed to start QR pairing: %v", err)
 			}
+		} else {
+			fmt.Println("\nWhatsApp is not linked yet.")
+			fmt.Println("Call session_pair(phone=\"519XXXXXXXX\") from your AI agent to get an 8-digit pairing code,")
+			fmt.Println("or start the bridge with PAIR_PHONE=519XXXXXXXX (set PAIR_QR=1 if you prefer QR).")
 		}
 	} else {
 		// Already logged in, just connect

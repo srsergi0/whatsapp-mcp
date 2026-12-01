@@ -1,7 +1,8 @@
 ﻿[CmdletBinding()]
 param(
     [int]$Port = 0,
-    [string]$PairPhone = ""
+    [string]$PairPhone = "",
+    [switch]$QR
 )
 
 $ErrorActionPreference = "Stop"
@@ -19,6 +20,8 @@ if ($Port -gt 0) {
 }
 if ($PairPhone) {
     $env:PAIR_PHONE = $PairPhone
+} elseif ($QR) {
+    $env:PAIR_QR = "1"
 }
 
 Push-Location $bridgeDir

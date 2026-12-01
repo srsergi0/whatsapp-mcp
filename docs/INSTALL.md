@@ -50,16 +50,16 @@ El instalador:
 - Filtrar en qué agentes registrar: `WHATSAPP_MCP_AGENTS=codex,claude,antigravity`
 - Desactivar el autoarranque del puente (si prefieres gestionarlo manualmente): `WHATSAPP_AUTO_START_BRIDGE=0`
 
-## Vincular WhatsApp
+## Vincular WhatsApp (código numérico recomendado)
 
 Abre un chat nuevo en tu agente y llama a:
-- `session_pair` (sin argumentos) → muestra el **código QR** directamente en el chat para escanear desde **WhatsApp → Dispositivos vinculados → Vincular un dispositivo**.
-- `session_pair` con `phone: "519XXXXXXXX"` → genera un **código de 8 dígitos** para vincular con número de teléfono.
+- `session_pair` con `phone: "519XXXXXXXX"` (**recomendado**) → genera un **código numérico de 8 dígitos** para ingresar en **WhatsApp → Dispositivos vinculados → Vincular un dispositivo → Vincular con el número de teléfono**. Evita problemas de renderizado de QR en terminales o chats.
+- `session_pair` con `method: "qr"` *(opcional)* → muestra un código QR si lo prefieres.
 - `session_status` → confirma `connected: true` y `logged_in: true`.
 
 Si prefieres arrancar el puente manualmente en una terminal:
-- Windows: `.\scripts\start-bridge.ps1` (opcional: `-Port 8081`, `-PairPhone 519XXXXXXXX`)
-- macOS / Linux: `./scripts/start-bridge.sh` (opcional: `WHATSAPP_BRIDGE_PORT=8081 PAIR_PHONE=519XXXXXXXX`)
+- Windows: `.\scripts\start-bridge.ps1 -PairPhone 519XXXXXXXX` (opcional: `-Port 8081`, o `-QR` para QR)
+- macOS / Linux: `PAIR_PHONE=519XXXXXXXX ./scripts/start-bridge.sh` (opcional: `WHATSAPP_BRIDGE_PORT=8081`, o `PAIR_QR=1` para QR)
 
 ## Compilar desde el código fuente (opcional)
 

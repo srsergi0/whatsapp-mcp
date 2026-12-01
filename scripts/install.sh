@@ -202,6 +202,7 @@ Installation complete!
 - Bridge: $REPO_ROOT/whatsapp-bridge/whatsapp-bridge
 
 Next step:
-  Open a new chat in your AI agent and call session_pair (or ask to link WhatsApp).
+  Open a new chat in your AI agent and call session_pair with your international phone number
+  (e.g. 519XXXXXXXX) to get an 8-digit pairing code.
   The MCP starts the local WhatsApp bridge automatically and chooses a free port.
 EOF
