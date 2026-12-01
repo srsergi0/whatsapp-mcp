@@ -20,18 +20,18 @@ bridge and pair again; your `store/` keeps everything else.
 **Port already in use**
 Another bridge (or instance) is running. Stop it, or start with a
 different port: `WHATSAPP_BRIDGE_PORT=8081 ./scripts/start-bridge.sh`
-(and point the server's `WHATSAPP_API_BASE_URL` at it).
+(and point the server's `WHATSAPP_BRIDGE_PORT` at it).
 
 **Bridge runs but tools say "connection refused"**
 The MCP server expects the bridge at `http://localhost:8080/api` by
 default. Check the bridge is up (`curl http://localhost:8080/api/...` is
-not needed — call `get_session_status` through your agent) and that the
+not needed — call `session_status` through your agent) and that the
 env var matches your port.
 
 **Messages are missing from history**
 History sync is progressive after pairing and only covers what WhatsApp
-sends to new linked devices. `list_messages` reads the local store; older
-history may simply not exist locally. Receipts (`get_message_receipts`)
+sends to new linked devices. `get_messages` reads the local store; older
+history may simply not exist locally. Receipts (`receipts`)
 exist only from when the bridge started logging events.
 
 ## Server-side limits you will hit

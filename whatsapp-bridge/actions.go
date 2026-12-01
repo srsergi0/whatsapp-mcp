@@ -1,7 +1,7 @@
 package main
 
 // actions.go — generic /api/action endpoint exposing whatsmeow capabilities
-// to the Python MCP server, plus local event logging (store/events.jsonl,
+// to the MCP server, plus local event logging (store/events.jsonl,
 // store/poll_votes.jsonl, store/polls.jsonl).
 // Added 2026-11-30 for the full MCP expansion. No logout / no delete-account
 // / no bulk-send actions are exposed here by design.

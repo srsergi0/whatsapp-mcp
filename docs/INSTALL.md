@@ -1,5 +1,8 @@
 # Instalación manual
 
+La instalación usa Bun y un puente Go. El flujo documentado cubre macOS,
+Linux y Windows x64.
+
 ## Descargar e instalar
 
 ```sh

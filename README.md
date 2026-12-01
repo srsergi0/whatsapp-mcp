@@ -1,6 +1,7 @@
 # WhatsApp MCP
 
 Lee y gestiona WhatsApp desde Codex con Bun y whatsmeow.
+Consulta las [herramientas disponibles](docs/FUNCTIONS.md).
 
 ## Instala este MCP
 

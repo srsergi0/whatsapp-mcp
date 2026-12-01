@@ -11,8 +11,8 @@ linked-device keys. Anyone with this folder can read and send as you.
 
 ## Network exposure
 
-- The bridge REST API has **no authentication** and binds to localhost.
-  That is safe on a single-user machine and **unsafe anywhere else**.
+- The bridge REST API binds to 127.0.0.1 and requires the bearer token
+  in `whatsapp-bridge/store/api-token`. Keep that token private.
 - Do **not** port-forward it, put it on a LAN interface, or tunnel it
   publicly without an authenticating reverse proxy in front.
 - The MCP server is stdio: it inherits the trust of whatever agent

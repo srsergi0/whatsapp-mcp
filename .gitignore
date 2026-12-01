@@ -13,11 +13,6 @@ bridge.log
 whatsapp-bridge/whatsapp-bridge
 whatsapp-bridge/whatsapp-bridge-*
 
-# Python
-__pycache__/
-*.pyc
-.venv/
-
 # Editors / OS
 .vscode/
 .idea/
