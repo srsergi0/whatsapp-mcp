@@ -179,14 +179,67 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 
 		case "get_session_status":
 			data := map[string]interface{}{
-				"connected": client.IsConnected(), "logged_in": client.IsLoggedIn(),
+				"connected":   client.IsConnected(),
+				"logged_in":   client.IsLoggedIn(),
+				"bridge_port": activeBridgePort,
 			}
 			if client.Store.ID != nil {
 				data["own_jid"] = client.Store.ID.String()
 				data["own_number"] = client.Store.ID.User
 			}
 			data["push_name"] = client.Store.PushName
+			if !client.IsLoggedIn() {
+				data["needs_pairing"] = true
+				for k, v := range pairMgr.snapshot() {
+					data[k] = v
+				}
+			}
 			ok("session status", data)
+
+		case "start_pairing":
+			if client.IsLoggedIn() {
+				data := map[string]interface{}{
+					"connected":      client.IsConnected(),
+					"logged_in":      true,
+					"already_linked": true,
+					"bridge_port":    activeBridgePort,
+				}
+				if client.Store.ID != nil {
+					data["own_jid"] = client.Store.ID.String()
+					data["own_number"] = client.Store.ID.User
+				}
+				ok("already linked", data)
+				return
+			}
+			if phone := pStr(p, "phone"); phone != "" {
+				code, err := pairMgr.requestPairingCode(client, phone)
+				if err != nil {
+					fail(err)
+					return
+				}
+				ok("pairing code generated", map[string]interface{}{
+					"method":       "pairing_code",
+					"phone":        digitsOnly(phone),
+					"pairing_code": code,
+					"instructions": "Open WhatsApp -> Linked devices -> Link a device -> Link with phone number instead, and enter this code immediately.",
+				})
+				return
+			}
+			qrCode, qrASCII, err := pairMgr.waitForQR(client, 15*time.Second)
+			if err != nil {
+				fail(err)
+				return
+			}
+			if client.IsLoggedIn() {
+				ok("already linked", map[string]interface{}{"connected": client.IsConnected(), "logged_in": true})
+				return
+			}
+			ok("qr ready", map[string]interface{}{
+				"method":       "qr",
+				"qr_code":      qrCode,
+				"qr_ascii":     qrASCII,
+				"instructions": "Open WhatsApp -> Linked devices -> Link a device and scan this QR code.",
+			})
 
 		case "send_message_ex":
 			recipient := pStr(p, "recipient")

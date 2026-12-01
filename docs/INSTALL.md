@@ -5,38 +5,23 @@ La instalación usa **Bun** (`>= 1.4.4`) y el **puente Go precompilado** publica
 - macOS `arm64` (Apple Silicon) y `amd64` (Intel)
 - Linux `amd64` y `arm64`
 
-No necesitas instalar Go ni un compilador C salvo que quieras compilar desde el código fuente.
+No necesitas instalar Go ni un compilador C, ni dejar terminales abiertas: cuando tu agente llama a cualquier herramienta, el servidor MCP arranca el puente local en segundo plano, elige un puerto libre automáticamente (guardado en `whatsapp-bridge/store/api-port`) y permite vincular WhatsApp directamente desde el chat con `session_pair`.
 
-## Instalación rápida (precompilado)
+## Instalación rápida (1 comando)
 
 ### Windows x64 (PowerShell)
-
-Instalación en un solo comando (descarga el repositorio en `%USERPROFILE%\whatsapp-mcp-whatsmeow`, instala/actualiza Bun, baja `whatsapp-bridge.exe` y `whatsapp-mcp-proxy.exe` verificados con SHA-256 e instala dependencias):
 
 ```powershell
 irm https://raw.githubusercontent.com/srsergi0/whatsapp-mcp-whatsmeow/main/scripts/install.ps1 | iex
 ```
 
-Si ya clonaste el repositorio, ejecuta dentro de la carpeta:
+Si ya clonaste el repositorio:
 
 ```powershell
 .\scripts\install.ps1
 ```
 
-Luego arranca el puente (escanea el QR en **WhatsApp → Dispositivos vinculados → Vincular un dispositivo**):
-
-```powershell
-.\scripts\start-bridge.ps1
-```
-
-Opciones útiles en Windows:
-- Vincular por código numérico: `.\scripts\start-bridge.ps1 -PairPhone 519XXXXXXXX`
-- Usar otro puerto (si `8080` está ocupado): `.\scripts\start-bridge.ps1 -Port 8081`
-- Instalar en otra carpeta: `$env:WHATSAPP_MCP_DIR = "D:\Project\whatsapp-mcp-whatsmeow"; irm https://raw.githubusercontent.com/srsergi0/whatsapp-mcp-whatsmeow/main/scripts/install.ps1 | iex`
-
 ### macOS y Linux
-
-Instalación en un solo comando:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/srsergi0/whatsapp-mcp-whatsmeow/main/scripts/install.sh | bash
@@ -48,37 +33,33 @@ Si ya clonaste el repositorio:
 ./scripts/install.sh
 ```
 
-Luego arranca el puente:
+El instalador:
+1. Clona o reutiliza el repositorio (preservando `whatsapp-bridge/store/`).
+2. Instala o actualiza Bun (`>= 1.4.4`).
+3. Descarga `whatsapp-bridge` y `whatsapp-mcp-proxy` precompilados y verifica su SHA-256.
+4. Instala las dependencias de Bun (`bun install --frozen-lockfile`).
+5. Registra automáticamente el MCP (`whatsapp-whatsmeow`) en los agentes detectados: **Codex**, **Claude Code**, **Antigravity**, **Cursor**, **Claude Desktop** y **OpenCode**.
 
-```sh
-./scripts/start-bridge.sh
-```
+### Opciones del instalador
 
-Para generar un código por teléfono en lugar de QR:
+- Cambiar el nombre del servidor MCP (por ejemplo para reemplazar una instalación llamada `whatsapp`):
+  - Windows: `$env:WHATSAPP_MCP_NAME = "whatsapp"; .\scripts\install.ps1` (o `.\scripts\install.ps1 -Name whatsapp`)
+  - macOS / Linux: `WHATSAPP_MCP_NAME=whatsapp ./scripts/install.sh` (o `./scripts/install.sh --name whatsapp`)
+- Instalar en otra carpeta: `WHATSAPP_MCP_DIR=/ruta/destino`
+- Omitir el registro automático en agentes: `-NoRegister` (Windows) / `--no-register` (macOS/Linux)
+- Filtrar en qué agentes registrar: `WHATSAPP_MCP_AGENTS=codex,claude,antigravity`
+- Desactivar el autoarranque del puente (si prefieres gestionarlo manualmente): `WHATSAPP_AUTO_START_BRIDGE=0`
 
-```sh
-PAIR_PHONE=519XXXXXXXX ./scripts/start-bridge.sh
-```
+## Vincular WhatsApp
 
-Deja el puente en ejecución. Su API local escucha en `127.0.0.1:8080` y genera un token en `whatsapp-bridge/store/api-token`. Si cambias el puerto con `WHATSAPP_BRIDGE_PORT`, usa ese mismo puerto tanto en el puente como en el agente MCP. El directorio `whatsapp-bridge/store/` guarda credenciales y mensajes.
+Abre un chat nuevo en tu agente y llama a:
+- `session_pair` (sin argumentos) → muestra el **código QR** directamente en el chat para escanear desde **WhatsApp → Dispositivos vinculados → Vincular un dispositivo**.
+- `session_pair` con `phone: "519XXXXXXXX"` → genera un **código de 8 dígitos** para vincular con número de teléfono.
+- `session_status` → confirma `connected: true` y `logged_in: true`.
 
-## Registrar el MCP
-
-### Codex
-
-```sh
-codex mcp add whatsapp-whatsmeow -- /ruta/absoluta/a/bun /ruta/al/repo/whatsapp-mcp-bun/index.ts
-```
-
-Si cambiaste el puerto del puente (por ejemplo `8081`):
-
-```sh
-codex mcp add whatsapp-whatsmeow --env WHATSAPP_BRIDGE_PORT=8081 -- /ruta/absoluta/a/bun /ruta/al/repo/whatsapp-mcp-bun/index.ts
-```
-
-Abre un chat nuevo si el agente todavía muestra el registro anterior. Ejecuta `session_status` y confirma que `connected` y `logged_in` estén en `true` después de vincular el teléfono.
-
-Para otros agentes (Claude Code, Claude Desktop, Cursor, VS Code), revisa las plantillas en `examples/`.
+Si prefieres arrancar el puente manualmente en una terminal:
+- Windows: `.\scripts\start-bridge.ps1` (opcional: `-Port 8081`, `-PairPhone 519XXXXXXXX`)
+- macOS / Linux: `./scripts/start-bridge.sh` (opcional: `WHATSAPP_BRIDGE_PORT=8081 PAIR_PHONE=519XXXXXXXX`)
 
 ## Compilar desde el código fuente (opcional)
 

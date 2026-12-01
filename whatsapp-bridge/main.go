@@ -18,7 +18,6 @@ import (
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
-	"github.com/mdp/qrterminal"
 
 	"bytes"
 
@@ -679,7 +678,7 @@ func extractDirectPathFromURL(url string) string {
 }
 
 // Start a REST API server to expose the WhatsApp client functionality
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int, token string) {
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int, token string) (int, error) {
 	// Handler for sending messages
 	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
@@ -780,16 +779,26 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 
 	registerActionHandler(client, messageStore)
 
-	// Start the server
-	serverAddr := fmt.Sprintf("127.0.0.1:%d", port)
+	// Bind local loopback listener (auto-selecting a free port when port == 0)
+	ln, boundPort, err := bindLocalListener(port)
+	if err != nil {
+		return 0, fmt.Errorf("failed to listen on local API port: %w", err)
+	}
+	activeBridgePort = boundPort
+	if err := writePortFile(apiPortFile, boundPort); err != nil {
+		fmt.Printf("Warning: could not write %s: %v\n", apiPortFile, err)
+	}
+
+	serverAddr := fmt.Sprintf("127.0.0.1:%d", boundPort)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
 
 	// Run server in a goroutine so it doesn't block
 	go func() {
-		if err := http.ListenAndServe(serverAddr, localAPI(token)); err != nil {
+		if err := http.Serve(ln, localAPI(token)); err != nil {
 			fmt.Printf("REST API server error: %v\n", err)
 		}
 	}()
+	return boundPort, nil
 }
 
 func main() {
@@ -902,6 +911,7 @@ func main() {
 			handleHistorySync(client, messageStore, v, logger)
 
 		case *events.Connected:
+			pairMgr.clearOnLogin()
 			logger.Infof("Connected to WhatsApp")
 
 		case *events.LoggedOut:
@@ -909,106 +919,52 @@ func main() {
 		}
 	})
 
-	// Create channel to track connection success
-	connected := make(chan bool, 1)
-
-	// Connect to WhatsApp
-	if client.Store.ID == nil {
-		// No ID stored, this is a new client, need to pair with phone
-		if pairPhone := os.Getenv("PAIR_PHONE"); pairPhone != "" {
-			// Pairing-code flow (added for Muse single-phone use):
-			// connect first, then ask WhatsApp for a code the user types in the app.
-			err = client.Connect()
-			if err != nil {
-				logger.Errorf("Failed to connect: %v", err)
-				return
-			}
-			code, err := client.PairPhone(context.Background(), pairPhone, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
-			if err != nil {
-				logger.Errorf("Failed to request pairing code: %v", err)
-				return
-			}
-			fmt.Printf("\n=== PAIRING CODE for %s: %s ===\n", pairPhone, code)
-			deadline := time.Now().Add(3 * time.Minute)
-			for client.Store.ID == nil && time.Now().Before(deadline) {
-				time.Sleep(time.Second)
-			}
-			if client.Store.ID == nil {
-				logger.Errorf("Timeout waiting for pairing code entry")
-				return
-			}
-			connected <- true
-		} else {
-			qrChan, _ := client.GetQRChannel(context.Background())
-			err = client.Connect()
-			if err != nil {
-				logger.Errorf("Failed to connect: %v", err)
-				return
-			}
-
-			// Print QR code for pairing with phone
-			for evt := range qrChan {
-				if evt.Event == "code" {
-					fmt.Println("\nScan this QR code with your WhatsApp app:")
-					qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
-				} else if evt.Event == "success" {
-					connected <- true
-					break
-				}
-			}
-		}
-
-		// Wait for connection
-		select {
-		case <-connected:
-			fmt.Println("\nSuccessfully connected and authenticated!")
-		case <-time.After(3 * time.Minute):
-			logger.Errorf("Timeout waiting for QR code scan")
-			return
-		}
-	} else {
-		// Already logged in, just connect
-		err = client.Connect()
-		if err != nil {
-			logger.Errorf("Failed to connect: %v", err)
-			return
-		}
-		connected <- true
-	}
-
-	// Wait a moment for connection to stabilize
-	time.Sleep(2 * time.Second)
-
-	if !client.IsConnected() {
-		logger.Errorf("Failed to establish stable connection")
-		return
-	}
-
-	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
-
-	// Start REST API server
-	port := 8080
+	// Start local REST API immediately so MCP tools can inspect status and pair in-chat
+	explicitPort := 0
 	if v := os.Getenv("WHATSAPP_BRIDGE_PORT"); v != "" {
-		fmt.Sscan(v, &port)
+		fmt.Sscan(v, &explicitPort)
 	}
 	token, err := bridgeToken()
 	if err != nil {
 		logger.Errorf("Failed to initialize bridge token: %v", err)
 		return
 	}
-	startRESTServer(client, messageStore, port, token)
+	boundPort, err := startRESTServer(client, messageStore, explicitPort, token)
+	if err != nil {
+		logger.Errorf("Failed to start REST API server: %v", err)
+		return
+	}
+
+	// Connect to WhatsApp or start pairing flow
+	if client.Store.ID == nil {
+		if pairPhone := os.Getenv("PAIR_PHONE"); pairPhone != "" {
+			if _, err := pairMgr.requestPairingCode(client, pairPhone); err != nil {
+				logger.Errorf("Failed to request pairing code: %v", err)
+			}
+		} else {
+			if err := pairMgr.startQR(client, true); err != nil {
+				logger.Errorf("Failed to start QR pairing: %v", err)
+			}
+		}
+	} else {
+		// Already logged in, just connect
+		if err := client.Connect(); err != nil {
+			logger.Errorf("Failed to connect: %v", err)
+			return
+		}
+		fmt.Println("\n✓ Connected to WhatsApp!")
+	}
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
 	signal.Notify(exitChan, syscall.SIGINT, syscall.SIGTERM)
 
-	fmt.Println("REST server is running. Press Ctrl+C to disconnect and exit.")
+	fmt.Printf("REST server is running on 127.0.0.1:%d. Press Ctrl+C to disconnect and exit.\n", boundPort)
 
 	// Wait for termination signal
 	<-exitChan
 
 	fmt.Println("Disconnecting...")
-	// Disconnect client
 	client.Disconnect()
 }
 

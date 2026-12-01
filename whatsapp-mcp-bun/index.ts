@@ -29,11 +29,34 @@ function createMcpServer() {
     });
   }
 
-  register('session_status', 'Check whether the local WhatsApp bridge is connected and logged in.', z.object({ detail: z.boolean().default(false) }), async ({ detail }) => {
+  register('session_status', 'Check whether the local WhatsApp bridge is connected and logged in. Auto-starts the local bridge if needed.', z.object({ detail: z.boolean().default(false) }), async ({ detail }) => {
     const result = await bridge('action', { action: 'get_session_status' });
     const status = result.data;
-    return detail ? status : { connected: status.connected, logged_in: status.logged_in };
+    if (detail) return status;
+    if (status.logged_in) return { connected: status.connected, logged_in: status.logged_in };
+    const compact: Record<string, unknown> = {
+      connected: status.connected,
+      logged_in: status.logged_in,
+      needs_pairing: true,
+    };
+    if (status.qr_ascii) compact.qr_ascii = status.qr_ascii;
+    if (status.pairing_code) compact.pairing_code = status.pairing_code;
+    if (status.pairing_phone) compact.pairing_phone = status.pairing_phone;
+    if (status.last_error) compact.last_error = status.last_error;
+    return compact;
   });
+
+  register(
+    'session_pair',
+    'Link WhatsApp directly from chat (auto-starts the bridge if needed). Without phone returns a live QR code; with international phone digits (e.g. 519XXXXXXXX) returns an 8-digit pairing code.',
+    z.object({
+      phone: z.string().min(7).optional().describe('Optional international phone number (e.g. 519XXXXXXXX) to pair with an 8-digit code instead of QR.'),
+    }),
+    async ({ phone }) => {
+      const result = await bridge('action', { action: 'start_pairing', params: phone ? { phone } : {} });
+      return result.data;
+    },
+  );
 
   for (const [name, tool] of Object.entries(createHistoryTools(seen))) {
     register(name, tool.description, tool.schema, tool.run);

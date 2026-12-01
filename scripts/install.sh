@@ -4,6 +4,8 @@ set -euo pipefail
 REPO_SLUG="${WHATSAPP_MCP_REPO:-srsergi0/whatsapp-mcp-whatsmeow}"
 VERSION="${WHATSAPP_MCP_VERSION:-latest}"
 FROM_SOURCE="${WHATSAPP_BUILD_FROM_SOURCE:-0}"
+NO_REGISTER="${WHATSAPP_NO_REGISTER:-0}"
+MCP_NAME="${WHATSAPP_MCP_NAME:-whatsapp-whatsmeow}"
 INSTALL_DIR="${WHATSAPP_MCP_DIR:-$HOME/whatsapp-mcp-whatsmeow}"
 
 while [[ $# -gt 0 ]]; do
@@ -11,6 +13,14 @@ while [[ $# -gt 0 ]]; do
     --from-source)
       FROM_SOURCE=1
       shift
+      ;;
+    --no-register)
+      NO_REGISTER=1
+      shift
+      ;;
+    --name)
+      MCP_NAME="${2:?--name requires a value}"
+      shift 2
       ;;
     --version)
       VERSION="${2:?--version requires a value}"
@@ -22,11 +32,11 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       cat <<'EOF'
-Usage: install.sh [--from-source] [--version vX.Y.Z] [--dir PATH]
+Usage: install.sh [--name NAME] [--no-register] [--from-source] [--version vX.Y.Z] [--dir PATH]
 
-Installs WhatsApp MCP (Bun + precompiled Go bridge & proxy).
-Downloads precompiled binaries from GitHub Releases by default so Go and a C
-compiler are not required. Falls back to building from source if unavailable.
+Installs WhatsApp MCP (Bun + precompiled Go bridge & proxy) and automatically
+registers it in detected AI agents (Codex, Claude Code, Antigravity, Cursor,
+Claude Desktop, OpenCode). Go and a C compiler are not required.
 EOF
       exit 0
       ;;
@@ -178,6 +188,12 @@ fi
 echo "Installing Bun MCP server dependencies..."
 (cd "$REPO_ROOT/whatsapp-mcp-bun" && "$bun_bin" install --frozen-lockfile)
 
+# 4. Auto-register MCP in detected AI agents
+if [[ "$NO_REGISTER" != "1" && -f "$REPO_ROOT/scripts/register-mcp.ts" ]]; then
+  echo ""
+  "$bun_bin" "$REPO_ROOT/scripts/register-mcp.ts" --name "$MCP_NAME" --bun "$bun_bin" --entry "$REPO_ROOT/whatsapp-mcp-bun/index.ts"
+fi
+
 cat <<EOF
 
 Installation complete!
@@ -185,10 +201,7 @@ Installation complete!
 - Bun:    $bun_bin
 - Bridge: $REPO_ROOT/whatsapp-bridge/whatsapp-bridge
 
-Next steps:
-1. Start the bridge and pair WhatsApp (QR code, or set PAIR_PHONE=519XXXXXXXX):
-   $REPO_ROOT/scripts/start-bridge.sh
-
-2. Register the MCP server in Codex:
-   codex mcp add whatsapp-whatsmeow -- "$bun_bin" "$REPO_ROOT/whatsapp-mcp-bun/index.ts"
+Next step:
+  Open a new chat in your AI agent and call session_pair (or ask to link WhatsApp).
+  The MCP starts the local WhatsApp bridge automatically and chooses a free port.
 EOF

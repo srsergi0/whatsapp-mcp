@@ -1,6 +1,8 @@
 [CmdletBinding()]
 param(
     [switch]$FromSource,
+    [switch]$NoRegister,
+    [string]$Name = $(if ($env:WHATSAPP_MCP_NAME) { $env:WHATSAPP_MCP_NAME } else { "whatsapp-whatsmeow" }),
     [string]$Version = $(if ($env:WHATSAPP_MCP_VERSION) { $env:WHATSAPP_MCP_VERSION } else { "latest" }),
     [string]$InstallDir = $(if ($env:WHATSAPP_MCP_DIR) { $env:WHATSAPP_MCP_DIR } else { Join-Path $env:USERPROFILE "whatsapp-mcp-whatsmeow" }),
     [string]$RepoSlug = $(if ($env:WHATSAPP_MCP_REPO) { $env:WHATSAPP_MCP_REPO } else { "srsergi0/whatsapp-mcp-whatsmeow" })
@@ -9,6 +11,7 @@ param(
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 if ($env:WHATSAPP_BUILD_FROM_SOURCE -eq "1") { $FromSource = $true }
+if ($env:WHATSAPP_NO_REGISTER -eq "1") { $NoRegister = $true }
 
 function Test-BunVersion {
     param([string]$BunExe)
@@ -224,15 +227,13 @@ try {
     Pop-Location
 }
 
-# 5. Check if default port 8080 is already in use
-$port8080Busy = $false
-try {
-    $conn = Get-NetTCPConnection -LocalPort 8080 -State Listen -ErrorAction SilentlyContinue
-    if ($conn) { $port8080Busy = $true }
-} catch {}
-
+# 5. Auto-register MCP in detected AI agents
 $entry = Join-Path $repoRoot "whatsapp-mcp-bun\index.ts"
-$startScript = Join-Path $repoRoot "scripts\start-bridge.ps1"
+$registerScript = Join-Path $repoRoot "scripts\register-mcp.ts"
+if (-not $NoRegister -and (Test-Path $registerScript)) {
+    Write-Host ""
+    & $bunExe $registerScript --name $Name --bun $bunExe --entry $entry
+}
 
 Write-Host ""
 Write-Host "Installation complete!" -ForegroundColor Green
@@ -240,19 +241,6 @@ Write-Host "  Repo:   $repoRoot"
 Write-Host "  Bun:    $bunExe"
 Write-Host "  Bridge: $(Join-Path $repoRoot 'whatsapp-bridge\whatsapp-bridge.exe')"
 Write-Host ""
-
-if ($port8080Busy) {
-    Write-Warning "Port 8080 is already in use on this machine. Use another port (for example 8081):"
-    Write-Host "1. Start the bridge:"
-    Write-Host "   & `"$startScript`" -Port 8081"
-    Write-Host ""
-    Write-Host "2. Register the MCP server in Codex:"
-    Write-Host "   codex mcp add whatsapp-whatsmeow --env WHATSAPP_BRIDGE_PORT=8081 -- `"$bunExe`" `"$entry`""
-} else {
-    Write-Host "Next steps:"
-    Write-Host "1. Start the bridge and scan the QR code (or pass -PairPhone 519XXXXXXXX):"
-    Write-Host "   & `"$startScript`""
-    Write-Host ""
-    Write-Host "2. Register the MCP server in Codex:"
-    Write-Host "   codex mcp add whatsapp-whatsmeow -- `"$bunExe`" `"$entry`""
-}
+Write-Host "Next step:"
+Write-Host "  Open a new chat in your AI agent and call session_pair (or ask to link WhatsApp)."
+Write-Host "  The MCP starts the local WhatsApp bridge automatically and chooses a free port."
