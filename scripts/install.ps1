@@ -2,10 +2,10 @@
 param(
     [switch]$FromSource,
     [switch]$NoRegister,
-    [string]$Name = $(if ($env:WHATSAPP_MCP_NAME) { $env:WHATSAPP_MCP_NAME } else { "whatsapp-whatsmeow" }),
+    [string]$Name = $(if ($env:WHATSAPP_MCP_NAME) { $env:WHATSAPP_MCP_NAME } else { "whatsapp" }),
     [string]$Version = $(if ($env:WHATSAPP_MCP_VERSION) { $env:WHATSAPP_MCP_VERSION } else { "latest" }),
-    [string]$InstallDir = $(if ($env:WHATSAPP_MCP_DIR) { $env:WHATSAPP_MCP_DIR } else { Join-Path $env:USERPROFILE "whatsapp-mcp-whatsmeow" }),
-    [string]$RepoSlug = $(if ($env:WHATSAPP_MCP_REPO) { $env:WHATSAPP_MCP_REPO } else { "srsergi0/whatsapp-mcp-whatsmeow" })
+    [string]$InstallDir = $(if ($env:WHATSAPP_MCP_DIR) { $env:WHATSAPP_MCP_DIR } else { Join-Path $env:USERPROFILE "whatsapp-mcp" }),
+    [string]$RepoSlug = $(if ($env:WHATSAPP_MCP_REPO) { $env:WHATSAPP_MCP_REPO } else { "srsergi0/whatsapp-mcp" })
 )
 
 $ErrorActionPreference = "Stop"
@@ -87,7 +87,7 @@ function Install-PrecompiledBridge {
     $resolvedTag = $Version
     if ($Version -eq "latest") {
         try {
-            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoSlug/releases/latest" -Headers @{ "User-Agent" = "whatsapp-mcp-whatsmeow-installer" } -UseBasicParsing
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoSlug/releases/latest" -Headers @{ "User-Agent" = "whatsapp-mcp-installer" } -UseBasicParsing
             if ($rel.tag_name) { $resolvedTag = $rel.tag_name }
         } catch {}
         $baseUrl = "https://github.com/$RepoSlug/releases/latest/download"

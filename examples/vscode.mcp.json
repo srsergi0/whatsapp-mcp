@@ -3,7 +3,7 @@
     "whatsapp-whatsmeow": {
       "command": "/ABSOLUTE/PATH/TO/bun",
       "args": [
-        "/ABSOLUTE/PATH/whatsapp-mcp-whatsmeow/whatsapp-mcp-bun/index.ts"
+        "/ABSOLUTE/PATH/whatsapp-mcp/whatsapp-mcp-bun/index.ts"
       ]
     }
   }

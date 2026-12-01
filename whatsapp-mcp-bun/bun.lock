@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "whatsapp-mcp-whatsmeow",
+      "name": "whatsapp-mcp",
       "dependencies": {
         "@modelcontextprotocol/server": "2.4.0",
         "zod": "4.6.7",

@@ -11,7 +11,7 @@ function getFlag(flag: string): string | undefined {
   return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
 }
 
-const serverName = getFlag('--name') ?? process.env.WHATSAPP_MCP_NAME ?? 'whatsapp-whatsmeow';
+const serverName = getFlag('--name') ?? process.env.WHATSAPP_MCP_NAME ?? 'whatsapp';
 const dryRun = args.includes('--dry-run');
 const filterRaw = getFlag('--agents') ?? process.env.WHATSAPP_MCP_AGENTS;
 const allowedAgents = filterRaw

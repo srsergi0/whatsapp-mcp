@@ -14,7 +14,7 @@ import {
   storeDir,
 } from './bridge';
 
-const REPO_SLUG = process.env.WHATSAPP_MCP_REPO ?? 'srsergi0/whatsapp-mcp-whatsmeow';
+const REPO_SLUG = process.env.WHATSAPP_MCP_REPO ?? 'srsergi0/whatsapp-mcp';
 const CHECK_INTERVAL_MS = Math.max(1, Number(process.env.WHATSAPP_UPDATE_INTERVAL_HOURS ?? 6)) * 3_600_000;
 const VERSION_FILE = join(storeDir, 'installed-version');
 const STATE_FILE = join(storeDir, 'update-state.json');
@@ -128,7 +128,7 @@ async function fetchLatestRelease(): Promise<ReleaseInfo> {
   const response = await fetch(`https://api.github.com/repos/${REPO_SLUG}/releases/latest`, {
     headers: {
       Accept: 'application/vnd.github+json',
-      'User-Agent': 'whatsapp-mcp-whatsmeow-updater',
+      'User-Agent': 'whatsapp-mcp-updater',
     },
     signal: AbortSignal.timeout(8_000),
   });

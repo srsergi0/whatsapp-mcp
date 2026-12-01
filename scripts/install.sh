@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_SLUG="${WHATSAPP_MCP_REPO:-srsergi0/whatsapp-mcp-whatsmeow}"
+REPO_SLUG="${WHATSAPP_MCP_REPO:-srsergi0/whatsapp-mcp}"
 VERSION="${WHATSAPP_MCP_VERSION:-latest}"
 FROM_SOURCE="${WHATSAPP_BUILD_FROM_SOURCE:-0}"
 NO_REGISTER="${WHATSAPP_NO_REGISTER:-0}"
-MCP_NAME="${WHATSAPP_MCP_NAME:-whatsapp-whatsmeow}"
-INSTALL_DIR="${WHATSAPP_MCP_DIR:-$HOME/whatsapp-mcp-whatsmeow}"
+MCP_NAME="${WHATSAPP_MCP_NAME:-whatsapp}"
+INSTALL_DIR="${WHATSAPP_MCP_DIR:-$HOME/whatsapp-mcp}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -75,7 +75,8 @@ if [[ -z "$REPO_ROOT" ]]; then
       tmp_src="$(mktemp -d)"
       trap 'rm -rf "$tmp_src"' EXIT
       curl -fsSL "https://github.com/${REPO_SLUG}/archive/refs/heads/main.tar.gz" | tar -xz -C "$tmp_src"
-      mv "$tmp_src"/whatsapp-mcp-whatsmeow-* "$REPO_ROOT"
+      extracted_dir="$(find "$tmp_src" -mindepth 1 -maxdepth 1 -type d | head -n1)"
+      mv "$extracted_dir" "$REPO_ROOT"
     fi
   fi
 fi
@@ -142,7 +143,7 @@ download_prebuilt() {
   archive="whatsapp-mcp-bridge-${platform}.tar.gz"
   resolved_tag="$VERSION"
   if [[ "$VERSION" == "latest" ]]; then
-    resolved_tag="$(curl -fsSL -H 'User-Agent: whatsapp-mcp-whatsmeow-installer' "https://api.github.com/repos/${REPO_SLUG}/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
+    resolved_tag="$(curl -fsSL -H 'User-Agent: whatsapp-mcp-installer' "https://api.github.com/repos/${REPO_SLUG}/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
     base_url="https://github.com/${REPO_SLUG}/releases/latest/download"
   else
     base_url="https://github.com/${REPO_SLUG}/releases/download/${VERSION}"

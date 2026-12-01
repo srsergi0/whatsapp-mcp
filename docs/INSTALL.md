@@ -1,6 +1,6 @@
 # Guía de instalación
 
-La instalación usa **Bun** (`>= 1.4.4`) y el **puente Go precompilado** publicado en [GitHub Releases](https://github.com/srsergi0/whatsapp-mcp-whatsmeow/releases) para:
+La instalación usa **Bun** (`>= 1.4.4`) y el **puente Go precompilado** publicado en [GitHub Releases](https://github.com/srsergi0/whatsapp-mcp/releases) para:
 - Windows `amd64`
 - macOS `arm64` (Apple Silicon) y `amd64` (Intel)
 - Linux `amd64` y `arm64`
@@ -12,7 +12,7 @@ No necesitas instalar Go ni un compilador C, ni dejar terminales abiertas: cuand
 ### Windows x64 (PowerShell)
 
 ```powershell
-irm https://raw.githubusercontent.com/srsergi0/whatsapp-mcp-whatsmeow/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/srsergi0/whatsapp-mcp/main/scripts/install.ps1 | iex
 ```
 
 Si ya clonaste el repositorio:
@@ -24,7 +24,7 @@ Si ya clonaste el repositorio:
 ### macOS y Linux
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/srsergi0/whatsapp-mcp-whatsmeow/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/srsergi0/whatsapp-mcp/main/scripts/install.sh | bash
 ```
 
 Si ya clonaste el repositorio:
