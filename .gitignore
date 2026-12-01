@@ -1,0 +1,30 @@
+# Session data — NEVER commit: it contains WhatsApp account keys
+/whatsapp-bridge/store/
+*.db
+*.db-shm
+*.db-wal
+
+# Runtime logs and event captures
+*.log
+*.jsonl
+bridge.log
+
+# Binaries
+whatsapp-bridge/whatsapp-bridge
+whatsapp-bridge/whatsapp-bridge-*
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Local env
+.env
+
+# Bun server
+node_modules/
