@@ -1,0 +1,202 @@
+name: Release Precompiled Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create or update (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }}/${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            arch: amd64
+            runner: ubuntu-24.04
+            ext: ""
+            archive: tar.gz
+            cc: gcc
+            run_tests: true
+          - os: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            ext: ""
+            archive: tar.gz
+            cc: gcc
+            run_tests: true
+          - os: darwin
+            arch: arm64
+            runner: macos-15
+            ext: ""
+            archive: tar.gz
+            cc: clang
+            run_tests: true
+          - os: darwin
+            arch: amd64
+            runner: macos-15
+            ext: ""
+            archive: tar.gz
+            cc: "clang -arch x86_64"
+            run_tests: false
+          - os: windows
+            arch: amd64
+            runner: windows-latest
+            ext: ".exe"
+            archive: zip
+            cc: gcc
+            run_tests: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: whatsapp-bridge/go.mod
+          cache-dependency-path: whatsapp-bridge/go.sum
+
+      - name: Ensure MinGW GCC on Windows
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "C:\msys64\ucrt64\bin",
+            "C:\msys64\mingw64\bin",
+            "C:\mingw64\bin"
+          )
+          if (-not (Get-Command gcc.exe -ErrorAction SilentlyContinue)) {
+            foreach ($dir in $candidates) {
+              if (Test-Path (Join-Path $dir "gcc.exe")) {
+                $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+                $env:PATH = "$dir;$env:PATH"
+                break
+              }
+            }
+          }
+          gcc --version
+
+      - name: Run bridge tests
+        if: matrix.run_tests
+        working-directory: whatsapp-bridge
+        env:
+          CGO_ENABLED: "1"
+          CC: ${{ matrix.cc }}
+        run: go test ./...
+
+      - name: Build binaries (Unix)
+        if: matrix.os != 'windows'
+        shell: bash
+        working-directory: whatsapp-bridge
+        env:
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
+          CC: ${{ matrix.cc }}
+        run: |
+          mkdir -p ../dist/stage
+          CGO_ENABLED=1 go build -mod=readonly -trimpath -ldflags="-s -w" \
+            -o ../dist/stage/whatsapp-bridge .
+          CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags="-s -w" \
+            -o ../dist/stage/whatsapp-mcp-proxy ./cmd/mcp-proxy
+          chmod +x ../dist/stage/whatsapp-bridge ../dist/stage/whatsapp-mcp-proxy
+          tar -C ../dist/stage -czf "../dist/whatsapp-mcp-bridge-${{ matrix.os }}-${{ matrix.arch }}.tar.gz" \
+            whatsapp-bridge whatsapp-mcp-proxy
+          ls -lh "../dist/whatsapp-mcp-bridge-${{ matrix.os }}-${{ matrix.arch }}.tar.gz"
+
+      - name: Build binaries (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        working-directory: whatsapp-bridge
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CC: gcc
+        run: |
+          New-Item -ItemType Directory -Force -Path ..\dist\stage | Out-Null
+          $env:CGO_ENABLED = "1"
+          go build -mod=readonly -trimpath -ldflags="-s -w" `
+            -o ..\dist\stage\whatsapp-bridge.exe .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $env:CGO_ENABLED = "0"
+          go build -mod=readonly -trimpath -ldflags="-s -w" `
+            -o ..\dist\stage\whatsapp-mcp-proxy.exe .\cmd\mcp-proxy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Verify no MinGW runtime DLLs are required on clean Windows machines
+          $dlls = objdump -p ..\dist\stage\whatsapp-bridge.exe | Select-String "DLL Name:"
+          Write-Host "Imported DLLs:"
+          $dlls | ForEach-Object { Write-Host $_.Line }
+          if ($dlls -match "libgcc|libwinpthread|libstdc") {
+            throw "Unexpected MinGW runtime DLL dependency detected!"
+          }
+
+          Compress-Archive `
+            -Path ..\dist\stage\whatsapp-bridge.exe, ..\dist\stage\whatsapp-mcp-proxy.exe `
+            -DestinationPath ..\dist\whatsapp-mcp-bridge-windows-amd64.zip `
+            -Force
+          Get-Item ..\dist\whatsapp-mcp-bridge-windows-amd64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bridge-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/whatsapp-mcp-bridge-${{ matrix.os }}-${{ matrix.arch }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum whatsapp-mcp-bridge-* | sort > checksums.txt
+          cat checksums.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          cat <<'EOF' > release-notes.md
+          Binarios precompilados de `whatsapp-bridge` y `whatsapp-mcp-proxy` para instalar sin necesidad de Go ni compilador C.
+
+          ### Instalación rápida
+
+          **Windows (PowerShell):**
+          ```powershell
+          irm https://raw.githubusercontent.com/srsergi0/whatsapp-mcp-whatsmeow/main/scripts/install.ps1 | iex
+          ```
+
+          **macOS / Linux:**
+          ```sh
+          curl -fsSL https://raw.githubusercontent.com/srsergi0/whatsapp-mcp-whatsmeow/main/scripts/install.sh | bash
+          ```
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "WhatsApp MCP $TAG" \
+              --notes-file release-notes.md \
+              --generate-notes
+          fi
