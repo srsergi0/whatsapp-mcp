@@ -15,48 +15,18 @@ permissions:
   contents: write
 
 jobs:
-  build:
-    name: Build (${{ matrix.os }}/${{ matrix.arch }})
+  build-linux:
+    name: Build (linux/${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: linux
-            arch: amd64
+          - arch: amd64
             runner: ubuntu-24.04
-            ext: ""
-            archive: tar.gz
-            cc: gcc
-            run_tests: true
-          - os: linux
-            arch: arm64
+          - arch: arm64
             runner: ubuntu-24.04-arm
-            ext: ""
-            archive: tar.gz
-            cc: gcc
-            run_tests: true
-          - os: darwin
-            arch: arm64
-            runner: macos-15
-            ext: ""
-            archive: tar.gz
-            cc: clang
-            run_tests: true
-          - os: darwin
-            arch: amd64
-            runner: macos-15
-            ext: ""
-            archive: tar.gz
-            cc: "clang -arch x86_64"
-            run_tests: false
-          - os: windows
-            arch: amd64
-            runner: windows-latest
-            ext: ".exe"
-            archive: zip
-            cc: gcc
-            run_tests: true
 
     steps:
       - uses: actions/checkout@v4
@@ -66,8 +36,93 @@ jobs:
           go-version-file: whatsapp-bridge/go.mod
           cache-dependency-path: whatsapp-bridge/go.sum
 
-      - name: Ensure MinGW GCC on Windows
-        if: matrix.os == 'windows'
+      - name: Run bridge tests
+        working-directory: whatsapp-bridge
+        env:
+          CGO_ENABLED: "1"
+        run: go test ./...
+
+      - name: Build binaries
+        working-directory: whatsapp-bridge
+        env:
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p ../dist/stage
+          CGO_ENABLED=1 go build -mod=readonly -trimpath -ldflags="-s -w" \
+            -o ../dist/stage/whatsapp-bridge .
+          CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags="-s -w" \
+            -o ../dist/stage/whatsapp-mcp-proxy ./cmd/mcp-proxy
+          chmod +x ../dist/stage/whatsapp-bridge ../dist/stage/whatsapp-mcp-proxy
+          tar -C ../dist/stage -czf "../dist/whatsapp-mcp-bridge-linux-${{ matrix.arch }}.tar.gz" \
+            whatsapp-bridge whatsapp-mcp-proxy
+          ls -lh "../dist/whatsapp-mcp-bridge-linux-${{ matrix.arch }}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bridge-linux-${{ matrix.arch }}
+          path: dist/whatsapp-mcp-bridge-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    name: Build (darwin/arm64 + darwin/amd64)
+    runs-on: macos-14
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: whatsapp-bridge/go.mod
+          cache-dependency-path: whatsapp-bridge/go.sum
+
+      - name: Run bridge tests (arm64)
+        working-directory: whatsapp-bridge
+        env:
+          CGO_ENABLED: "1"
+        run: go test ./...
+
+      - name: Build darwin/arm64 and darwin/amd64
+        working-directory: whatsapp-bridge
+        run: |
+          build_arch() {
+            local arch="$1" cc="$2"
+            local stage="../dist/stage-${arch}"
+            mkdir -p "$stage"
+            GOOS=darwin GOARCH="$arch" CGO_ENABLED=1 CC="$cc" \
+              go build -mod=readonly -trimpath -ldflags="-s -w" \
+              -o "$stage/whatsapp-bridge" .
+            GOOS=darwin GOARCH="$arch" CGO_ENABLED=0 \
+              go build -mod=readonly -trimpath -ldflags="-s -w" \
+              -o "$stage/whatsapp-mcp-proxy" ./cmd/mcp-proxy
+            chmod +x "$stage/whatsapp-bridge" "$stage/whatsapp-mcp-proxy"
+            tar -C "$stage" -czf "../dist/whatsapp-mcp-bridge-darwin-${arch}.tar.gz" \
+              whatsapp-bridge whatsapp-mcp-proxy
+            ls -lh "../dist/whatsapp-mcp-bridge-darwin-${arch}.tar.gz"
+          }
+
+          build_arch arm64 "clang"
+          build_arch amd64 "clang -arch x86_64"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bridge-darwin
+          path: dist/whatsapp-mcp-bridge-darwin-*.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: Build (windows/amd64)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: whatsapp-bridge/go.mod
+          cache-dependency-path: whatsapp-bridge/go.sum
+
+      - name: Ensure MinGW GCC
         shell: pwsh
         run: |
           $candidates = @(
@@ -87,36 +142,16 @@ jobs:
           gcc --version
 
       - name: Run bridge tests
-        if: matrix.run_tests
         working-directory: whatsapp-bridge
+        shell: pwsh
         env:
           CGO_ENABLED: "1"
-          CC: ${{ matrix.cc }}
+          CC: gcc
         run: go test ./...
 
-      - name: Build binaries (Unix)
-        if: matrix.os != 'windows'
-        shell: bash
+      - name: Build binaries
         working-directory: whatsapp-bridge
-        env:
-          GOOS: ${{ matrix.os }}
-          GOARCH: ${{ matrix.arch }}
-          CC: ${{ matrix.cc }}
-        run: |
-          mkdir -p ../dist/stage
-          CGO_ENABLED=1 go build -mod=readonly -trimpath -ldflags="-s -w" \
-            -o ../dist/stage/whatsapp-bridge .
-          CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags="-s -w" \
-            -o ../dist/stage/whatsapp-mcp-proxy ./cmd/mcp-proxy
-          chmod +x ../dist/stage/whatsapp-bridge ../dist/stage/whatsapp-mcp-proxy
-          tar -C ../dist/stage -czf "../dist/whatsapp-mcp-bridge-${{ matrix.os }}-${{ matrix.arch }}.tar.gz" \
-            whatsapp-bridge whatsapp-mcp-proxy
-          ls -lh "../dist/whatsapp-mcp-bridge-${{ matrix.os }}-${{ matrix.arch }}.tar.gz"
-
-      - name: Build binaries (Windows)
-        if: matrix.os == 'windows'
         shell: pwsh
-        working-directory: whatsapp-bridge
         env:
           GOOS: windows
           GOARCH: amd64
@@ -133,7 +168,6 @@ jobs:
             -o ..\dist\stage\whatsapp-mcp-proxy.exe .\cmd\mcp-proxy
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          # Verify no MinGW runtime DLLs are required on clean Windows machines
           $dlls = objdump -p ..\dist\stage\whatsapp-bridge.exe | Select-String "DLL Name:"
           Write-Host "Imported DLLs:"
           $dlls | ForEach-Object { Write-Host $_.Line }
@@ -149,13 +183,13 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: bridge-${{ matrix.os }}-${{ matrix.arch }}
-          path: dist/whatsapp-mcp-bridge-${{ matrix.os }}-${{ matrix.arch }}.${{ matrix.archive }}
+          name: bridge-windows-amd64
+          path: dist/whatsapp-mcp-bridge-windows-amd64.zip
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build-linux, build-macos, build-windows]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
