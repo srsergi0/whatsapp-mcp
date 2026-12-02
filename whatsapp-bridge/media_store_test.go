@@ -4,6 +4,9 @@ import (
 	"database/sql"
 	"testing"
 	"time"
+
+	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestSanitizeFilename(t *testing.T) {
@@ -77,5 +80,62 @@ func TestStoreChatPreservesNameAndLatestTimestamp(t *testing.T) {
 	}
 	if !ts.Equal(t2) {
 		t.Fatalf("last_message_time = %v, want %v", ts, t2)
+	}
+}
+
+func TestExtractDirectPathPreservesSignedQueryParams(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "full mmg url with signature query",
+			in:   "https://mmg.whatsapp.net/v/t62.7118-24/943369746_1034453978939587_6670411929065897126_n.enc?ccb=11-4&oh=01_Q5Aa6Q&oe=6B37A75C&_nc_sid=5e03e0&mms3=true",
+			want: "/v/t62.7118-24/943369746_1034453978939587_6670411929065897126_n.enc?ccb=11-4&oh=01_Q5Aa6Q&oe=6B37A75C&_nc_sid=5e03e0&mms3=true",
+		},
+		{
+			name: "o1 direct path already starting with slash",
+			in:   "/o1/v/t24/f2/m234/AQ_test?ccb=9-4&oh=01_abc&oe=6B37A75C&_nc_sid=5e03e0&mms3=true",
+			want: "/o1/v/t24/f2/m234/AQ_test?ccb=9-4&oh=01_abc&oe=6B37A75C&_nc_sid=5e03e0&mms3=true",
+		},
+		{
+			name: "empty",
+			in:   "   ",
+			want: "",
+		},
+	}
+	for _, tc := range cases {
+		if got := extractDirectPathFromURL(tc.in); got != tc.want {
+			t.Errorf("%s: extractDirectPathFromURL(%q) = %q, want %q", tc.name, tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestUnwrapAndExtractMediaInfoWithDirectPathFallback(t *testing.T) {
+	dp := "/v/t62.7118-24/abc_n.enc?ccb=11-4&oh=sig&oe=exp&_nc_sid=5e03e0&mms3=true"
+	wrapped := &waProto.Message{
+		EphemeralMessage: &waProto.FutureProofMessage{
+			Message: &waProto.Message{
+				DocumentWithCaptionMessage: &waProto.FutureProofMessage{
+					Message: &waProto.Message{
+						DocumentMessage: &waProto.DocumentMessage{
+							FileName:   proto.String("invoice.pdf"),
+							Caption:    proto.String("Factura abril"),
+							DirectPath: proto.String(dp),
+							MediaKey:   []byte{1, 2, 3},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	if got := extractTextContent(wrapped); got != "Factura abril" {
+		t.Fatalf("extractTextContent = %q, want %q", got, "Factura abril")
+	}
+	mediaType, filename, loc, mk, _, _, _ := extractMediaInfo(wrapped)
+	if mediaType != "document" || filename != "invoice.pdf" || loc != dp || len(mk) != 3 {
+		t.Fatalf("extractMediaInfo = (%q, %q, %q, len=%d), want (document, invoice.pdf, %q, 3)", mediaType, filename, loc, len(mk), dp)
 	}
 }

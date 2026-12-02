@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"mime"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"os/signal"
 	"path"
@@ -243,8 +244,37 @@ func (store *MessageStore) GetChats() (map[string]time.Time, error) {
 	return chats, nil
 }
 
-// Extract text content from a message
+// Unwrap WhatsApp container messages (ephemeral, view-once, document-with-caption, edited).
+func unwrapMessage(msg *waProto.Message) *waProto.Message {
+	for i := 0; i < 6 && msg != nil; i++ {
+		if inner := msg.GetEphemeralMessage().GetMessage(); inner != nil {
+			msg = inner
+			continue
+		}
+		if inner := msg.GetViewOnceMessage().GetMessage(); inner != nil {
+			msg = inner
+			continue
+		}
+		if inner := msg.GetViewOnceMessageV2().GetMessage(); inner != nil {
+			msg = inner
+			continue
+		}
+		if inner := msg.GetDocumentWithCaptionMessage().GetMessage(); inner != nil {
+			msg = inner
+			continue
+		}
+		if inner := msg.GetEditedMessage().GetMessage(); inner != nil {
+			msg = inner
+			continue
+		}
+		break
+	}
+	return msg
+}
+
+// Extract text content (or media caption) from a message
 func extractTextContent(msg *waProto.Message) string {
+	msg = unwrapMessage(msg)
 	if msg == nil {
 		return ""
 	}
@@ -254,9 +284,14 @@ func extractTextContent(msg *waProto.Message) string {
 		return text
 	} else if extendedText := msg.GetExtendedTextMessage(); extendedText != nil {
 		return extendedText.GetText()
+	} else if img := msg.GetImageMessage(); img != nil && img.GetCaption() != "" {
+		return img.GetCaption()
+	} else if vid := msg.GetVideoMessage(); vid != nil && vid.GetCaption() != "" {
+		return vid.GetCaption()
+	} else if doc := msg.GetDocumentMessage(); doc != nil && doc.GetCaption() != "" {
+		return doc.GetCaption()
 	}
 
-	// For now, we're ignoring non-text messages
 	return ""
 }
 
@@ -483,8 +518,23 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 	return true, fmt.Sprintf("Message sent to %s", recipient), string(resp.ID)
 }
 
+// preferredMediaLocation picks the best downloadable URL or DirectPath from a media protobuf.
+// WhatsApp's CDN requires the signed query parameters (ccb/oh/oe/_nc_sid/mms3) present in DirectPath/URL.
+func preferredMediaLocation(rawURL, directPath string) string {
+	rawURL = strings.TrimSpace(rawURL)
+	directPath = strings.TrimSpace(directPath)
+	if directPath != "" && (rawURL == "" || !strings.Contains(rawURL, "?")) {
+		return directPath
+	}
+	if rawURL != "" {
+		return rawURL
+	}
+	return directPath
+}
+
 // Extract media info from a message
 func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, url string, mediaKey []byte, fileSHA256 []byte, fileEncSHA256 []byte, fileLength uint64) {
+	msg = unwrapMessage(msg)
 	if msg == nil {
 		return "", "", "", nil, nil, nil, 0
 	}
@@ -492,19 +542,22 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 	// Check for image message
 	if img := msg.GetImageMessage(); img != nil {
 		return "image", "image_" + time.Now().Format("20060102_150405") + ".jpg",
-			img.GetURL(), img.GetMediaKey(), img.GetFileSHA256(), img.GetFileEncSHA256(), img.GetFileLength()
+			preferredMediaLocation(img.GetURL(), img.GetDirectPath()),
+			img.GetMediaKey(), img.GetFileSHA256(), img.GetFileEncSHA256(), img.GetFileLength()
 	}
 
 	// Check for video message
 	if vid := msg.GetVideoMessage(); vid != nil {
 		return "video", "video_" + time.Now().Format("20060102_150405") + ".mp4",
-			vid.GetURL(), vid.GetMediaKey(), vid.GetFileSHA256(), vid.GetFileEncSHA256(), vid.GetFileLength()
+			preferredMediaLocation(vid.GetURL(), vid.GetDirectPath()),
+			vid.GetMediaKey(), vid.GetFileSHA256(), vid.GetFileEncSHA256(), vid.GetFileLength()
 	}
 
 	// Check for audio message
 	if aud := msg.GetAudioMessage(); aud != nil {
 		return "audio", "audio_" + time.Now().Format("20060102_150405") + ".ogg",
-			aud.GetURL(), aud.GetMediaKey(), aud.GetFileSHA256(), aud.GetFileEncSHA256(), aud.GetFileLength()
+			preferredMediaLocation(aud.GetURL(), aud.GetDirectPath()),
+			aud.GetMediaKey(), aud.GetFileSHA256(), aud.GetFileEncSHA256(), aud.GetFileLength()
 	}
 
 	// Check for document message
@@ -514,7 +567,8 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 			filename = "document_" + time.Now().Format("20060102_150405")
 		}
 		return "document", filename,
-			doc.GetURL(), doc.GetMediaKey(), doc.GetFileSHA256(), doc.GetFileEncSHA256(), doc.GetFileLength()
+			preferredMediaLocation(doc.GetURL(), doc.GetDirectPath()),
+			doc.GetMediaKey(), doc.GetFileSHA256(), doc.GetFileEncSHA256(), doc.GetFileLength()
 	}
 
 	return "", "", "", nil, nil, nil, 0
@@ -719,7 +773,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// If we don't have all the media info we need, we can't download
-	if url == "" || len(mediaKey) == 0 || len(fileSHA256) == 0 || len(fileEncSHA256) == 0 || fileLength == 0 {
+	if url == "" || len(mediaKey) == 0 || len(fileSHA256) == 0 || len(fileEncSHA256) == 0 {
 		return false, "", "", "", fmt.Errorf("incomplete media information for download")
 	}
 
@@ -768,24 +822,28 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	return true, mediaType, safeFilename, absPath, nil
 }
 
-// Extract direct path from a WhatsApp media URL
-func extractDirectPathFromURL(url string) string {
-	// The direct path is typically in the URL, we need to extract it
-	// Example URL: https://mmg.whatsapp.net/v/t62.7118-24/13812002_698058036224062_3424455886509161511_n.enc?ccb=11-4&oh=...
-
-	// Find the path part after the domain
-	parts := strings.SplitN(url, ".net/", 2)
-	if len(parts) < 2 {
-		return url // Return original URL if parsing fails
+// Extract direct path (including signed query params) from a WhatsApp media URL or DirectPath.
+// whatsmeow.Client.Download appends "&hash=...&mms-type=...&__wa-mms=" to DirectPath, so the
+// query parameters (?ccb=...&oh=...&oe=...&_nc_sid=...&mms3=true) MUST be preserved or WhatsApp
+// CDN responds with HTTP 403 Forbidden.
+func extractDirectPathFromURL(rawURL string) string {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return ""
 	}
-
-	pathPart := parts[1]
-
-	// Remove query parameters
-	pathPart = strings.SplitN(pathPart, "?", 2)[0]
-
-	// Create proper direct path format
-	return "/" + pathPart
+	// Already a direct path (e.g., "/v/t62.7118-24/...?ccb=11-4&oh=...")
+	if strings.HasPrefix(rawURL, "/") {
+		return rawURL
+	}
+	if parsed, err := neturl.Parse(rawURL); err == nil && parsed.Path != "" {
+		return parsed.RequestURI()
+	}
+	// Fallback: keep everything after ".net/" including query parameters
+	parts := strings.SplitN(rawURL, ".net/", 2)
+	if len(parts) < 2 {
+		return rawURL
+	}
+	return "/" + parts[1]
 }
 
 // Start a REST API server to expose the WhatsApp client functionality

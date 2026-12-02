@@ -34,8 +34,14 @@ function createMcpServer() {
   }
 
   register('session_status', 'Check whether the local WhatsApp bridge is connected and logged in. Auto-starts the local bridge if needed.', z.object({ detail: z.boolean().default(false) }), async ({ detail }) => {
-    const result = await bridge('action', { action: 'get_session_status' });
-    const status = result.data;
+    let result = await bridge('action', { action: 'get_session_status' });
+    let status = result.data;
+    // Wait briefly if already paired (own_jid set) and finishing initial WebSocket login handshake.
+    for (let i = 0; i < 3 && status.own_jid && !status.logged_in; i++) {
+      await Bun.sleep(500);
+      result = await bridge('action', { action: 'get_session_status' });
+      status = result.data;
+    }
     if (detail) {
       return {
         ...status,
@@ -44,6 +50,7 @@ function createMcpServer() {
       };
     }
     if (status.logged_in) return { connected: status.connected, logged_in: status.logged_in };
+    if (status.own_jid) return { connected: status.connected, logged_in: false, connecting: true, needs_pairing: false };
     const compact: Record<string, unknown> = {
       connected: status.connected,
       logged_in: status.logged_in,
