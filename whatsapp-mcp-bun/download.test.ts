@@ -3,7 +3,7 @@ import { Database } from 'bun:sqlite';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { clearDirectoryCache, resolveTargetRefAsync } from './directory';
+import { clearDirectoryCache, resolveTargetRefAsync, rewriteMentionTags } from './directory';
 import { buildMediaSqlFilter, findLatestMediaMessage, findMediaMessages, normalizeMediaFilters, saveDownloadedMedia } from './history';
 
 const tempDirs: string[] = [];
@@ -230,5 +230,17 @@ describe('sticker media filter', () => {
 
     const stickers = findMediaMessages({ chat_jid: 'TCEOS', media_type: 'sticker', limit: 5 }, dir);
     expect(stickers.map(m => m.id)).toEqual(['STK001AAAABBBB']);
+  });
+});
+
+describe('rewriteMentionTags', () => {
+  test('rewrites @Name tags to @digits for native WhatsApp mentions while preserving plain text', () => {
+    const out = rewriteMentionTags('Hola @Tceos, revisa el PDF con @Ana!', [
+      { raw: 'Tceos', jid: '51955141614@s.whatsapp.net' },
+      { raw: 'Ana', jid: '51911111111@s.whatsapp.net' },
+    ]);
+    expect(out).toBe('Hola @51955141614, revisa el PDF con @51911111111!');
+    // Ghost mentions (no @Name in text) stay untouched
+    expect(rewriteMentionTags('Reunión en 5 min', [{ raw: 'Tceos', jid: '51955141614@s.whatsapp.net' }])).toBe('Reunión en 5 min');
   });
 });

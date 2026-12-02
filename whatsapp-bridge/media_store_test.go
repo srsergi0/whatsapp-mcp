@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"testing"
 	"time"
 
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -262,5 +264,80 @@ func TestUpdateMessageContentAndMarkRevoked(t *testing.T) {
 	_ = db.QueryRow("SELECT content, media_type FROM messages WHERE id='MSG1'").Scan(&content, &mt)
 	if content != "[deleted]" || mt != "" {
 		t.Fatalf("after revoke: content=%q mt=%q", content, mt)
+	}
+}
+
+func TestStickerAudioStoreAndReplaceFileExt(t *testing.T) {
+	if got := replaceFileExt("tceos_sticker.jpg", ".webp"); got != "tceos_sticker.webp" {
+		t.Fatalf("replaceFileExt = %q, want tceos_sticker.webp", got)
+	}
+	if got := replaceFileExt("clip.gif", "mp4"); got != "clip.mp4" {
+		t.Fatalf("replaceFileExt = %q, want clip.mp4", got)
+	}
+
+	dp := "/v/t62.7117-24/aud_n.enc?ccb=11-4&oh=sig&oe=exp&_nc_sid=5e03e0&mms3=true"
+	audioStk := &waProto.Message{
+		AudioStickerMessage: &waProto.FutureProofMessage{
+			Message: &waProto.Message{
+				StickerMessage: &waProto.StickerMessage{
+					Audio: &waE2E.StickerMessage_AudioMessage{
+						AudioMessage: &waProto.AudioMessage{
+							DirectPath:    proto.String(dp),
+							MediaKey:      []byte{1, 2, 3},
+							FileSHA256:    []byte{4, 5, 6},
+							FileEncSHA256: []byte{7, 8, 9},
+							FileLength:    proto.Uint64(1234),
+							Seconds:       proto.Uint32(2),
+						},
+					},
+				},
+			},
+		},
+	}
+	fn, loc, mk, sha, enc, flen, secs, ok := extractStickerAudioInfo(audioStk)
+	if !ok || loc != dp || len(mk) != 3 || flen != 1234 || secs != 2 || fn == "" {
+		t.Fatalf("extractStickerAudioInfo failed: ok=%v fn=%q loc=%q len=%d secs=%d", ok, fn, loc, flen, secs)
+	}
+
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+	_, err = db.Exec(`
+		CREATE TABLE messages (
+			id TEXT, chat_jid TEXT, sender TEXT, content TEXT, timestamp TIMESTAMP, is_from_me BOOLEAN,
+			media_type TEXT, filename TEXT, url TEXT, media_key BLOB, file_sha256 BLOB, file_enc_sha256 BLOB, file_length INTEGER,
+			PRIMARY KEY (id, chat_jid)
+		);
+		CREATE TABLE sticker_audio (
+			message_id TEXT, chat_jid TEXT, filename TEXT, url TEXT, media_key BLOB,
+			file_sha256 BLOB, file_enc_sha256 BLOB, file_length INTEGER, seconds INTEGER,
+			PRIMARY KEY (message_id, chat_jid)
+		);
+	`)
+	if err != nil {
+		t.Fatalf("create tables: %v", err)
+	}
+	store := &MessageStore{db: db}
+	if err := store.StoreStickerAudio("STK1", "chat@g.us", fn, loc, mk, sha, enc, flen, secs); err != nil {
+		t.Fatalf("StoreStickerAudio: %v", err)
+	}
+	gotFn, gotURL, _, _, _, gotLen, err := store.GetStickerAudio("STK1", "chat@g.us")
+	if err != nil || gotFn != fn || gotURL != dp || gotLen != 1234 {
+		t.Fatalf("GetStickerAudio = (%q, %q, %d, %v)", gotFn, gotURL, gotLen, err)
+	}
+	// MarkMessageRevoked should also clean up sticker_audio
+	if err := store.MarkMessageRevoked("STK1", "chat@g.us"); err != nil {
+		t.Fatalf("MarkMessageRevoked: %v", err)
+	}
+	if _, _, _, _, _, _, err := store.GetStickerAudio("STK1", "chat@g.us"); err == nil {
+		t.Fatalf("expected sticker_audio row to be deleted on revoke")
+	}
+
+	// Explicit mention resolution + deduplication
+	jids, err := resolveMentionJIDs(context.Background(), nil, types.JID{User: "123", Server: types.GroupServer}, []string{"51955141614", "51955141614@s.whatsapp.net", "51999999999"}, false)
+	if err != nil || len(jids) != 2 || jids[0] != "51955141614@s.whatsapp.net" || jids[1] != "51999999999@s.whatsapp.net" {
+		t.Fatalf("resolveMentionJIDs = (%v, %v)", jids, err)
 	}
 }

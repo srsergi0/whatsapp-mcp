@@ -828,3 +828,20 @@ export function createDirectoryTools() {
     },
   };
 }
+
+/**
+ * Replaces @<Name> tags in message text with @<digits> matching each resolved JID
+ * so WhatsApp renders clickable native mention pills alongside ContextInfo.MentionedJID.
+ */
+export function rewriteMentionTags(message: string, resolved: Array<{ raw: string; jid: string }>): string {
+  let out = message;
+  for (const { raw, jid } of resolved) {
+    const cleanRaw = raw.trim().replace(/^@+/, '');
+    const user = jid.split('@')[0]?.split(':')[0] ?? '';
+    if (!cleanRaw || !user || cleanRaw === user || cleanRaw === jid) continue;
+    const escaped = cleanRaw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`@${escaped}(?=$|[\\s,.;:!?()\\[\\]{}"'])`, 'gi');
+    out = out.replace(re, `@${user}`);
+  }
+  return out;
+}

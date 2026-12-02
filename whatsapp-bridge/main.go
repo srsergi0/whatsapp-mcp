@@ -88,6 +88,19 @@ func NewMessageStore() (*MessageStore, error) {
 		);
 		CREATE INDEX IF NOT EXISTS messages_chat_timestamp ON messages(chat_jid, timestamp);
 		CREATE INDEX IF NOT EXISTS messages_short_id ON messages(substr(id, -8) COLLATE NOCASE, chat_jid);
+
+		CREATE TABLE IF NOT EXISTS sticker_audio (
+			message_id TEXT,
+			chat_jid TEXT,
+			filename TEXT,
+			url TEXT,
+			media_key BLOB,
+			file_sha256 BLOB,
+			file_enc_sha256 BLOB,
+			file_length INTEGER,
+			seconds INTEGER,
+			PRIMARY KEY (message_id, chat_jid)
+		);
 	`)
 	if err != nil {
 		db.Close()
@@ -177,6 +190,9 @@ func storeOutgoingMessage(client *whatsmeow.Client, messageStore *MessageStore, 
 		filename = sanitizeFilename(overrideFilename)
 	}
 	_ = messageStore.StoreMessage(msgID, chatStr, sender, content, ts, true, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength)
+	if afn, aurl, amk, asha, aenc, alen, asecs, ok := extractStickerAudioInfo(msg); ok {
+		_ = messageStore.StoreStickerAudio(msgID, chatStr, afn, aurl, amk, asha, aenc, alen, asecs)
+	}
 }
 
 // Store a message in the database
@@ -344,241 +360,305 @@ type SendMessageResponse struct {
 
 // SendMessageRequest represents the request body for the send message API
 type SendMessageRequest struct {
-	Recipient string `json:"recipient"`
-	Message   string `json:"message"`
-	MediaPath string `json:"media_path,omitempty"`
+	Recipient  string   `json:"recipient"`
+	Message    string   `json:"message"`
+	MediaPath  string   `json:"media_path,omitempty"`
+	VoiceNote  bool     `json:"voice_note,omitempty"`
+	Gif        bool     `json:"gif,omitempty"`
+	Mentions   []string `json:"mentions,omitempty"`
+	MentionAll bool     `json:"mention_all,omitempty"`
+}
+
+// SendMediaOptions configures optional media transcoding, quoting, and mentions when sending messages.
+type SendMediaOptions struct {
+	OverrideFilename string
+	VoiceNote        bool
+	Gif              bool
+	Mentions         []string
+	MentionAll       bool
+	ContextInfo      *waProto.ContextInfo
 }
 
 // Function to send a WhatsApp message
 func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string) (bool, string, string) {
-	return sendWhatsAppMessageWithName(client, messageStore, recipient, message, mediaPath, "")
+	return sendWhatsAppMessageOpts(client, messageStore, recipient, message, mediaPath, SendMediaOptions{})
 }
 
 // sendWhatsAppMessageWithName sends a text or media message with an optional clean display filename override (used by forward_message).
 func sendWhatsAppMessageWithName(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, overrideName string) (bool, string, string) {
+	return sendWhatsAppMessageOpts(client, messageStore, recipient, message, mediaPath, SendMediaOptions{OverrideFilename: overrideName})
+}
+
+// buildMediaMessage uploads mediaPath and constructs the corresponding WhatsApp protobuf message.
+func buildMediaMessage(ctx context.Context, client *whatsmeow.Client, mediaPath string, message string, opts SendMediaOptions) (*waProto.Message, string, error) {
+	msg := &waProto.Message{}
+	fileExt := strings.TrimPrefix(strings.ToLower(filepath.Ext(mediaPath)), ".")
+	baseName := opts.OverrideFilename
+	if baseName == "" {
+		baseName = filepath.Base(mediaPath)
+	}
+
+	// Force Ogg Opus voice note (PTT) when requested or when input is .ogg/.opus
+	if opts.VoiceNote {
+		oggBytes, seconds, waveform, err := prepareVoiceNoteBytes(mediaPath)
+		if err != nil {
+			return nil, "", err
+		}
+		resp, err := client.Upload(ctx, oggBytes, whatsmeow.MediaAudio)
+		if err != nil {
+			return nil, "", fmt.Errorf("error uploading voice note: %w", err)
+		}
+		msg.AudioMessage = &waProto.AudioMessage{
+			Mimetype:      proto.String("audio/ogg; codecs=opus"),
+			URL:           &resp.URL,
+			DirectPath:    &resp.DirectPath,
+			MediaKey:      resp.MediaKey,
+			FileEncSHA256: resp.FileEncSHA256,
+			FileSHA256:    resp.FileSHA256,
+			FileLength:    &resp.FileLength,
+			Seconds:       proto.Uint32(seconds),
+			PTT:           proto.Bool(true),
+			Waveform:      waveform,
+			ContextInfo:   opts.ContextInfo,
+		}
+		return msg, replaceFileExt(baseName, ".ogg"), nil
+	}
+
+	// Real animated GIF playback (.gif auto-converted to H.264 MP4 when ffmpeg is available, or .mp4 with gif=true)
+	if opts.Gif || fileExt == "gif" {
+		if mp4Bytes, okGif, err := prepareGifVideoBytes(mediaPath); err != nil {
+			return nil, "", err
+		} else if okGif {
+			resp, err := client.Upload(ctx, mp4Bytes, whatsmeow.MediaVideo)
+			if err != nil {
+				return nil, "", fmt.Errorf("error uploading GIF video: %w", err)
+			}
+			msg.VideoMessage = &waProto.VideoMessage{
+				Caption:       proto.String(message),
+				Mimetype:      proto.String("video/mp4"),
+				GifPlayback:   proto.Bool(true),
+				URL:           &resp.URL,
+				DirectPath:    &resp.DirectPath,
+				MediaKey:      resp.MediaKey,
+				FileEncSHA256: resp.FileEncSHA256,
+				FileSHA256:    resp.FileSHA256,
+				FileLength:    &resp.FileLength,
+				ContextInfo:   opts.ContextInfo,
+			}
+			return msg, replaceFileExt(baseName, ".mp4"), nil
+		}
+	}
+
+	mediaData, err := os.ReadFile(mediaPath)
+	if err != nil {
+		return nil, "", fmt.Errorf("error reading media file: %w", err)
+	}
+
+	var mediaType whatsmeow.MediaType
+	var mimeType string
+	isVoiceNote := false
+
+	switch fileExt {
+	case "jpg", "jpeg":
+		mediaType = whatsmeow.MediaImage
+		mimeType = "image/jpeg"
+	case "png":
+		mediaType = whatsmeow.MediaImage
+		mimeType = "image/png"
+	case "gif":
+		mediaType = whatsmeow.MediaImage
+		mimeType = "image/gif"
+	case "webp":
+		mediaType = whatsmeow.MediaImage
+		mimeType = "image/webp"
+	case "ogg", "opus", "mp3", "m4a", "aac", "wav", "flac":
+		mediaType = whatsmeow.MediaAudio
+		mimeType, isVoiceNote, _ = audioMimeForExt(fileExt)
+	case "mp4":
+		mediaType = whatsmeow.MediaVideo
+		mimeType = "video/mp4"
+	case "avi":
+		mediaType = whatsmeow.MediaVideo
+		mimeType = "video/avi"
+	case "mov":
+		mediaType = whatsmeow.MediaVideo
+		mimeType = "video/quicktime"
+	case "mkv":
+		mediaType = whatsmeow.MediaVideo
+		mimeType = "video/x-matroska"
+	case "webm":
+		mediaType = whatsmeow.MediaVideo
+		mimeType = "video/webm"
+	default:
+		mediaType = whatsmeow.MediaDocument
+		switch fileExt {
+		case "pdf":
+			mimeType = "application/pdf"
+		case "doc":
+			mimeType = "application/msword"
+		case "docx":
+			mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+		case "xls":
+			mimeType = "application/vnd.ms-excel"
+		case "xlsx":
+			mimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+		case "ppt":
+			mimeType = "application/vnd.ms-powerpoint"
+		case "pptx":
+			mimeType = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+		case "txt":
+			mimeType = "text/plain"
+		case "csv":
+			mimeType = "text/csv"
+		case "json":
+			mimeType = "application/json"
+		case "zip":
+			mimeType = "application/zip"
+		default:
+			if detected := mime.TypeByExtension("." + fileExt); detected != "" {
+				if i := strings.Index(detected, ";"); i >= 0 {
+					detected = strings.TrimSpace(detected[:i])
+				}
+				mimeType = detected
+			} else {
+				mimeType = "application/octet-stream"
+			}
+		}
+	}
+
+	resp, err := client.Upload(ctx, mediaData, mediaType)
+	if err != nil {
+		return nil, "", fmt.Errorf("error uploading media: %w", err)
+	}
+
+	switch mediaType {
+	case whatsmeow.MediaImage:
+		msg.ImageMessage = &waProto.ImageMessage{
+			Caption:       proto.String(message),
+			Mimetype:      proto.String(mimeType),
+			URL:           &resp.URL,
+			DirectPath:    &resp.DirectPath,
+			MediaKey:      resp.MediaKey,
+			FileEncSHA256: resp.FileEncSHA256,
+			FileSHA256:    resp.FileSHA256,
+			FileLength:    &resp.FileLength,
+			ContextInfo:   opts.ContextInfo,
+		}
+	case whatsmeow.MediaAudio:
+		var seconds uint32 = 30
+		var waveform []byte
+		if strings.Contains(mimeType, "ogg") {
+			if analyzedSeconds, analyzedWaveform, aerr := analyzeOggOpus(mediaData); aerr == nil {
+				seconds = analyzedSeconds
+				waveform = analyzedWaveform
+			} else {
+				fmt.Printf("Warning: Ogg Opus analysis fallback (%v)\n", aerr)
+				seconds = estimateAudioSeconds(len(mediaData), 2000)
+				waveform = placeholderWaveform(seconds)
+			}
+		} else {
+			seconds = estimateAudioSeconds(len(mediaData), 8000)
+		}
+		msg.AudioMessage = &waProto.AudioMessage{
+			Mimetype:      proto.String(mimeType),
+			URL:           &resp.URL,
+			DirectPath:    &resp.DirectPath,
+			MediaKey:      resp.MediaKey,
+			FileEncSHA256: resp.FileEncSHA256,
+			FileSHA256:    resp.FileSHA256,
+			FileLength:    &resp.FileLength,
+			Seconds:       proto.Uint32(seconds),
+			PTT:           proto.Bool(isVoiceNote),
+			Waveform:      waveform,
+			ContextInfo:   opts.ContextInfo,
+		}
+	case whatsmeow.MediaVideo:
+		msg.VideoMessage = &waProto.VideoMessage{
+			Caption:       proto.String(message),
+			Mimetype:      proto.String(mimeType),
+			URL:           &resp.URL,
+			DirectPath:    &resp.DirectPath,
+			MediaKey:      resp.MediaKey,
+			FileEncSHA256: resp.FileEncSHA256,
+			FileSHA256:    resp.FileSHA256,
+			FileLength:    &resp.FileLength,
+			ContextInfo:   opts.ContextInfo,
+		}
+	case whatsmeow.MediaDocument:
+		msg.DocumentMessage = &waProto.DocumentMessage{
+			Title:         proto.String(baseName),
+			FileName:      proto.String(baseName),
+			Caption:       proto.String(message),
+			Mimetype:      proto.String(mimeType),
+			URL:           &resp.URL,
+			DirectPath:    &resp.DirectPath,
+			MediaKey:      resp.MediaKey,
+			FileEncSHA256: resp.FileEncSHA256,
+			FileSHA256:    resp.FileSHA256,
+			FileLength:    &resp.FileLength,
+			ContextInfo:   opts.ContextInfo,
+		}
+	}
+
+	return msg, baseName, nil
+}
+
+// sendWhatsAppMessageOpts sends a text or media message with full support for voice_note, gif, mentions, and quoting.
+func sendWhatsAppMessageOpts(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, opts SendMediaOptions) (bool, string, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp", ""
 	}
 
-	// Create JID for recipient
 	var recipientJID types.JID
 	var err error
-
-	// Check if recipient is a JID
-	isJID := strings.Contains(recipient, "@")
-
-	if isJID {
-		// Parse the JID string
+	if strings.Contains(recipient, "@") {
 		recipientJID, err = types.ParseJID(recipient)
 		if err != nil {
 			return false, fmt.Sprintf("Error parsing JID: %v", err), ""
 		}
 	} else {
-		// Create JID from phone number
 		recipientJID = types.JID{
 			User:   recipient,
-			Server: "s.whatsapp.net", // For personal chats
+			Server: "s.whatsapp.net",
 		}
 	}
 
-	msg := &waProto.Message{}
+	ctx := context.Background()
+	mentionedJIDs, err := resolveMentionJIDs(ctx, client, recipientJID, opts.Mentions, opts.MentionAll)
+	if err != nil {
+		return false, fmt.Sprintf("Error resolving mentions: %v", err), ""
+	}
+	if len(mentionedJIDs) > 0 {
+		if opts.ContextInfo == nil {
+			opts.ContextInfo = &waProto.ContextInfo{}
+		}
+		opts.ContextInfo.MentionedJID = mentionedJIDs
+	}
 
-	// Check if we have media to send
+	var msg *waProto.Message
+	storedName := opts.OverrideFilename
 	if mediaPath != "" {
-		// Read media file
-		mediaData, err := os.ReadFile(mediaPath)
+		msg, storedName, err = buildMediaMessage(ctx, client, mediaPath, message, opts)
 		if err != nil {
-			return false, fmt.Sprintf("Error reading media file: %v", err), ""
+			return false, err.Error(), ""
 		}
-
-		// Determine media type and mime type based on file extension
-		fileExt := strings.TrimPrefix(strings.ToLower(filepath.Ext(mediaPath)), ".")
-		var mediaType whatsmeow.MediaType
-		var mimeType string
-		isVoiceNote := false
-
-		// Handle different media types
-		switch fileExt {
-		// Image types
-		case "jpg", "jpeg":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/jpeg"
-		case "png":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/png"
-		case "gif":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/gif"
-		case "webp":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/webp"
-
-		// Audio types (.ogg/.opus -> PTT voice note; .mp3/.m4a/.aac/.wav/.flac -> audio player)
-		case "ogg", "opus", "mp3", "m4a", "aac", "wav", "flac":
-			mediaType = whatsmeow.MediaAudio
-			mimeType, isVoiceNote, _ = audioMimeForExt(fileExt)
-
-		// Video types
-		case "mp4":
-			mediaType = whatsmeow.MediaVideo
-			mimeType = "video/mp4"
-		case "avi":
-			mediaType = whatsmeow.MediaVideo
-			mimeType = "video/avi"
-		case "mov":
-			mediaType = whatsmeow.MediaVideo
-			mimeType = "video/quicktime"
-		case "mkv":
-			mediaType = whatsmeow.MediaVideo
-			mimeType = "video/x-matroska"
-		case "webm":
-			mediaType = whatsmeow.MediaVideo
-			mimeType = "video/webm"
-
-		// Document types (for any other file type)
-		default:
-			mediaType = whatsmeow.MediaDocument
-			switch fileExt {
-			case "pdf":
-				mimeType = "application/pdf"
-			case "doc":
-				mimeType = "application/msword"
-			case "docx":
-				mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-			case "xls":
-				mimeType = "application/vnd.ms-excel"
-			case "xlsx":
-				mimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-			case "ppt":
-				mimeType = "application/vnd.ms-powerpoint"
-			case "pptx":
-				mimeType = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-			case "txt":
-				mimeType = "text/plain"
-			case "csv":
-				mimeType = "text/csv"
-			case "json":
-				mimeType = "application/json"
-			case "zip":
-				mimeType = "application/zip"
-			default:
-				if detected := mime.TypeByExtension("." + fileExt); detected != "" {
-					if i := strings.Index(detected, ";"); i >= 0 {
-						detected = strings.TrimSpace(detected[:i])
-					}
-					mimeType = detected
-				} else {
-					mimeType = "application/octet-stream"
-				}
-			}
-		}
-
-		// Upload media to WhatsApp servers
-		resp, err := client.Upload(context.Background(), mediaData, mediaType)
-		if err != nil {
-			return false, fmt.Sprintf("Error uploading media: %v", err), ""
-		}
-
-		fmt.Println("Media uploaded", resp)
-
-		// Create the appropriate message type based on media type
-		switch mediaType {
-		case whatsmeow.MediaImage:
-			msg.ImageMessage = &waProto.ImageMessage{
-				Caption:       proto.String(message),
-				Mimetype:      proto.String(mimeType),
-				URL:           &resp.URL,
-				DirectPath:    &resp.DirectPath,
-				MediaKey:      resp.MediaKey,
-				FileEncSHA256: resp.FileEncSHA256,
-				FileSHA256:    resp.FileSHA256,
-				FileLength:    &resp.FileLength,
-			}
-		case whatsmeow.MediaAudio:
-			var seconds uint32 = 30
-			var waveform []byte
-
-			if strings.Contains(mimeType, "ogg") {
-				if analyzedSeconds, analyzedWaveform, aerr := analyzeOggOpus(mediaData); aerr == nil {
-					seconds = analyzedSeconds
-					waveform = analyzedWaveform
-				} else {
-					fmt.Printf("Warning: Ogg Opus analysis fallback (%v)\n", aerr)
-					seconds = uint32(len(mediaData) / 2000)
-					if seconds < 1 {
-						seconds = 1
-					} else if seconds > 300 {
-						seconds = 300
-					}
-					waveform = placeholderWaveform(seconds)
-				}
-			} else {
-				seconds = uint32(len(mediaData) / 8000)
-				if seconds < 1 {
-					seconds = 1
-				} else if seconds > 300 {
-					seconds = 300
-				}
-			}
-
-			msg.AudioMessage = &waProto.AudioMessage{
-				Mimetype:      proto.String(mimeType),
-				URL:           &resp.URL,
-				DirectPath:    &resp.DirectPath,
-				MediaKey:      resp.MediaKey,
-				FileEncSHA256: resp.FileEncSHA256,
-				FileSHA256:    resp.FileSHA256,
-				FileLength:    &resp.FileLength,
-				Seconds:       proto.Uint32(seconds),
-				PTT:           proto.Bool(isVoiceNote),
-				Waveform:      waveform,
-			}
-		case whatsmeow.MediaVideo:
-			msg.VideoMessage = &waProto.VideoMessage{
-				Caption:       proto.String(message),
-				Mimetype:      proto.String(mimeType),
-				URL:           &resp.URL,
-				DirectPath:    &resp.DirectPath,
-				MediaKey:      resp.MediaKey,
-				FileEncSHA256: resp.FileEncSHA256,
-				FileSHA256:    resp.FileSHA256,
-				FileLength:    &resp.FileLength,
-			}
-		case whatsmeow.MediaDocument:
-			baseName := overrideName
-			if baseName == "" {
-				baseName = filepath.Base(mediaPath)
-			}
-			msg.DocumentMessage = &waProto.DocumentMessage{
-				Title:         proto.String(baseName),
-				FileName:      proto.String(baseName),
-				Caption:       proto.String(message),
-				Mimetype:      proto.String(mimeType),
-				URL:           &resp.URL,
-				DirectPath:    &resp.DirectPath,
-				MediaKey:      resp.MediaKey,
-				FileEncSHA256: resp.FileEncSHA256,
-				FileSHA256:    resp.FileSHA256,
-				FileLength:    &resp.FileLength,
-			}
+	} else if opts.ContextInfo != nil {
+		msg = &waProto.Message{
+			ExtendedTextMessage: &waProto.ExtendedTextMessage{
+				Text:        proto.String(message),
+				ContextInfo: opts.ContextInfo,
+			},
 		}
 	} else {
-		msg.Conversation = proto.String(message)
+		msg = &waProto.Message{Conversation: proto.String(message)}
 	}
 
-	// Send message
-	resp, err := client.SendMessage(context.Background(), recipientJID, msg)
-
+	resp, err := client.SendMessage(ctx, recipientJID, msg)
 	if err != nil {
 		return false, fmt.Sprintf("Error sending message: %v", err), ""
 	}
 
-	storedName := overrideName
-	if storedName == "" && mediaPath != "" {
-		storedName = filepath.Base(mediaPath)
-	}
 	storeOutgoingMessage(client, messageStore, recipientJID, string(resp.ID), resp.Timestamp, msg, message, storedName)
-
 	return true, fmt.Sprintf("Message sent to %s", recipient), string(resp.ID)
 }
 
@@ -691,6 +771,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	if err != nil {
 		logger.Warnf("Failed to store message: %v", err)
 	} else {
+		if afn, aurl, amk, asha, aenc, alen, asecs, ok := extractStickerAudioInfo(msg.Message); ok {
+			_ = messageStore.StoreStickerAudio(msg.Info.ID, chatJID, afn, aurl, amk, asha, aenc, alen, asecs)
+		}
 		// Log message reception
 		timestamp := msg.Info.Timestamp.Format("2006-01-02 15:04:05")
 		direction := "←"
@@ -711,14 +794,17 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 type DownloadMediaRequest struct {
 	MessageID string `json:"message_id"`
 	ChatJID   string `json:"chat_jid"`
+	Part      string `json:"part,omitempty"` // ""|"sticker"|"audio"|"both" (for Audio Stickers)
 }
 
 // DownloadMediaResponse represents the response for the download media API
 type DownloadMediaResponse struct {
-	Success  bool   `json:"success"`
-	Message  string `json:"message"`
-	Filename string `json:"filename,omitempty"`
-	Path     string `json:"path,omitempty"`
+	Success       bool   `json:"success"`
+	Message       string `json:"message"`
+	Filename      string `json:"filename,omitempty"`
+	Path          string `json:"path,omitempty"`
+	AudioFilename string `json:"audio_filename,omitempty"`
+	AudioPath     string `json:"audio_path,omitempty"`
 }
 
 // Store additional media info in the database
@@ -747,11 +833,79 @@ func (store *MessageStore) MarkMessageRevoked(id, chatJID string) error {
 	if store == nil || id == "" || chatJID == "" {
 		return nil
 	}
+	_, _ = store.db.Exec("DELETE FROM sticker_audio WHERE message_id = ? AND chat_jid = ?", id, chatJID)
 	_, err := store.db.Exec(
 		"UPDATE messages SET content = '[deleted]', media_type = '', filename = '', url = '', media_key = NULL, file_sha256 = NULL, file_enc_sha256 = NULL, file_length = 0 WHERE id = ? AND chat_jid = ?",
 		id, chatJID,
 	)
 	return err
+}
+
+// StoreStickerAudio persists the embedded audio metadata of a WhatsApp Audio Sticker.
+func (store *MessageStore) StoreStickerAudio(messageID, chatJID, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64, seconds uint32) error {
+	if store == nil || messageID == "" || chatJID == "" || url == "" {
+		return nil
+	}
+	_, err := store.db.Exec(
+		`INSERT OR REPLACE INTO sticker_audio
+		(message_id, chat_jid, filename, url, media_key, file_sha256, file_enc_sha256, file_length, seconds)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		messageID, chatJID, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, seconds,
+	)
+	return err
+}
+
+// GetStickerAudio retrieves the embedded audio download metadata for an Audio Sticker.
+func (store *MessageStore) GetStickerAudio(messageID, chatJID string) (string, string, []byte, []byte, []byte, uint64, error) {
+	var filename, url string
+	var mediaKey, fileSHA256, fileEncSHA256 []byte
+	var fileLength uint64
+	err := store.db.QueryRow(
+		"SELECT filename, url, media_key, file_sha256, file_enc_sha256, file_length FROM sticker_audio WHERE message_id = ? AND chat_jid = ?",
+		messageID, chatJID,
+	).Scan(&filename, &url, &mediaKey, &fileSHA256, &fileEncSHA256, &fileLength)
+	return filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, err
+}
+
+// downloadStickerAudio downloads and caches the embedded audio track of an Audio Sticker.
+func downloadStickerAudio(client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string) (bool, string, string, error) {
+	filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, err := messageStore.GetStickerAudio(messageID, chatJID)
+	if err != nil {
+		return false, "", "", fmt.Errorf("no embedded sticker audio found for message %s", messageID)
+	}
+	if url == "" || len(mediaKey) == 0 || len(fileSHA256) == 0 || len(fileEncSHA256) == 0 {
+		return false, "", "", fmt.Errorf("incomplete sticker audio metadata for download")
+	}
+	chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(chatJID, ":", "_"))
+	if err := os.MkdirAll(chatDir, 0755); err != nil {
+		return false, "", "", fmt.Errorf("failed to create chat directory: %v", err)
+	}
+	safeFilename := sanitizeFilename(filename)
+	localPath := filepath.Join(chatDir, cachedMediaFilename(messageID, safeFilename))
+	absPath, err := filepath.Abs(localPath)
+	if err != nil {
+		return false, "", "", fmt.Errorf("failed to get absolute path: %v", err)
+	}
+	if _, err := os.Stat(localPath); err == nil {
+		return true, safeFilename, absPath, nil
+	}
+	downloader := &MediaDownloader{
+		URL:           url,
+		DirectPath:    extractDirectPathFromURL(url),
+		MediaKey:      mediaKey,
+		FileLength:    fileLength,
+		FileSHA256:    fileSHA256,
+		FileEncSHA256: fileEncSHA256,
+		MediaType:     whatsmeow.MediaAudio,
+	}
+	mediaData, err := client.Download(context.Background(), downloader)
+	if err != nil {
+		return false, "", "", fmt.Errorf("failed to download sticker audio: %v", err)
+	}
+	if err := os.WriteFile(localPath, mediaData, 0644); err != nil {
+		return false, "", "", fmt.Errorf("failed to save sticker audio: %v", err)
+	}
+	return true, safeFilename, absPath, nil
 }
 
 // Get media info from the database
@@ -972,7 +1126,12 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		fmt.Println("Received request to send message")
 
 		// Send the message
-		success, message, msgID := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, req.MediaPath)
+		success, message, msgID := sendWhatsAppMessageOpts(client, messageStore, req.Recipient, req.Message, req.MediaPath, SendMediaOptions{
+			VoiceNote:  req.VoiceNote,
+			Gif:        req.Gif,
+			Mentions:   req.Mentions,
+			MentionAll: req.MentionAll,
+		})
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -1011,11 +1170,30 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
-		// Download the media
-		success, mediaType, filename, path, err := downloadMedia(client, messageStore, req.MessageID, req.ChatJID)
-
-		// Set response headers
+		part := strings.ToLower(strings.TrimSpace(req.Part))
 		w.Header().Set("Content-Type", "application/json")
+
+		if part == "audio" {
+			okAud, audName, audPath, audErr := downloadStickerAudio(client, messageStore, req.MessageID, req.ChatJID)
+			if !okAud || audErr != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(DownloadMediaResponse{
+					Success: false,
+					Message: fmt.Sprintf("Failed to download sticker audio: %v", audErr),
+				})
+				return
+			}
+			json.NewEncoder(w).Encode(DownloadMediaResponse{
+				Success:  true,
+				Message:  "Successfully downloaded sticker audio",
+				Filename: audName,
+				Path:     audPath,
+			})
+			return
+		}
+
+		// Download the primary media
+		success, mediaType, filename, path, err := downloadMedia(client, messageStore, req.MessageID, req.ChatJID)
 
 		// Handle download result
 		if !success || err != nil {
@@ -1032,13 +1210,21 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
-		// Send successful response
-		json.NewEncoder(w).Encode(DownloadMediaResponse{
+		resp := DownloadMediaResponse{
 			Success:  true,
 			Message:  fmt.Sprintf("Successfully downloaded %s media", mediaType),
 			Filename: filename,
 			Path:     path,
-		})
+		}
+		if part == "both" {
+			if okAud, audName, audPath, audErr := downloadStickerAudio(client, messageStore, req.MessageID, req.ChatJID); okAud && audErr == nil {
+				resp.AudioFilename = audName
+				resp.AudioPath = audPath
+			}
+		}
+
+		// Send successful response
+		json.NewEncoder(w).Encode(resp)
 	})
 
 	registerActionHandler(client, messageStore)
@@ -1450,6 +1636,9 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				if err != nil {
 					logger.Warnf("Failed to store history message: %v", err)
 				} else {
+					if afn, aurl, amk, asha, aenc, alen, asecs, ok := extractStickerAudioInfo(msg.Message.Message); ok {
+						_ = messageStore.StoreStickerAudio(msgID, chatJID, afn, aurl, amk, asha, aenc, alen, asecs)
+					}
 					syncedCount++
 					// Log successful message storage
 					if mediaType != "" {

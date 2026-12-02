@@ -264,14 +264,35 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 				return
 			}
 			text := pStr(p, "message")
-			sentMsg := &waProto.Message{Conversation: proto.String(text)}
+			mentionedJIDs, err := resolveMentionJIDs(ctx, client, jid, pStrList(p, "mentions"), pBool(p, "mention_all"))
+			if err != nil {
+				fail(err)
+				return
+			}
+			var sentMsg *waProto.Message
+			if len(mentionedJIDs) > 0 {
+				sentMsg = &waProto.Message{
+					ExtendedTextMessage: &waProto.ExtendedTextMessage{
+						Text: proto.String(text),
+						ContextInfo: &waProto.ContextInfo{
+							MentionedJID: mentionedJIDs,
+						},
+					},
+				}
+			} else {
+				sentMsg = &waProto.Message{Conversation: proto.String(text)}
+			}
 			resp, err := client.SendMessage(ctx, jid, sentMsg)
 			if err != nil {
 				fail(err)
 				return
 			}
 			storeOutgoingMessage(client, messageStore, jid, string(resp.ID), resp.Timestamp, sentMsg, text, "")
-			writeAction(w, true, "sent", map[string]interface{}{"timestamp": resp.Timestamp}, string(resp.ID))
+			outData := map[string]interface{}{"timestamp": resp.Timestamp}
+			if len(mentionedJIDs) > 0 {
+				outData["mentioned_count"] = len(mentionedJIDs)
+			}
+			writeAction(w, true, "sent", outData, string(resp.ID))
 
 		case "send_reaction":
 			chat, err := parseJID(pStr(p, "chat_jid"))
@@ -412,25 +433,52 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 			} else {
 				participant = chat
 			}
-			msg := &waProto.Message{
-				ExtendedTextMessage: &waProto.ExtendedTextMessage{
-					Text: proto.String(pStr(p, "message")),
-					ContextInfo: &waProto.ContextInfo{
-						StanzaID:    proto.String(pStr(p, "quoted_message_id")),
-						Participant: proto.String(participant.String()),
-						QuotedMessage: &waProto.Message{
-							Conversation: proto.String(pStr(p, "quoted_text")),
-						},
-					},
+			mentionedJIDs, err := resolveMentionJIDs(ctx, client, chat, pStrList(p, "mentions"), pBool(p, "mention_all"))
+			if err != nil {
+				fail(err)
+				return
+			}
+			ctxInfo := &waProto.ContextInfo{
+				StanzaID:    proto.String(pStr(p, "quoted_message_id")),
+				Participant: proto.String(participant.String()),
+				QuotedMessage: &waProto.Message{
+					Conversation: proto.String(pStr(p, "quoted_text")),
 				},
+				MentionedJID: mentionedJIDs,
+			}
+			text := pStr(p, "message")
+			mediaPath := pStr(p, "media_path")
+			var msg *waProto.Message
+			storedFilename := ""
+			if mediaPath != "" {
+				msg, storedFilename, err = buildMediaMessage(ctx, client, mediaPath, text, SendMediaOptions{
+					VoiceNote:   pBool(p, "voice_note"),
+					Gif:         pBool(p, "gif"),
+					ContextInfo: ctxInfo,
+				})
+				if err != nil {
+					fail(err)
+					return
+				}
+			} else {
+				msg = &waProto.Message{
+					ExtendedTextMessage: &waProto.ExtendedTextMessage{
+						Text:        proto.String(text),
+						ContextInfo: ctxInfo,
+					},
+				}
 			}
 			resp, err := client.SendMessage(ctx, chat, msg)
 			if err != nil {
 				fail(err)
 				return
 			}
-			storeOutgoingMessage(client, messageStore, chat, string(resp.ID), resp.Timestamp, msg, pStr(p, "message"), "")
-			writeAction(w, true, "reply sent", nil, string(resp.ID))
+			storeOutgoingMessage(client, messageStore, chat, string(resp.ID), resp.Timestamp, msg, text, storedFilename)
+			outData := map[string]interface{}(nil)
+			if len(mentionedJIDs) > 0 {
+				outData = map[string]interface{}{"mentioned_count": len(mentionedJIDs)}
+			}
+			writeAction(w, true, "reply sent", outData, string(resp.ID))
 
 		case "forward_message":
 			chat, err := parseJID(pStr(p, "chat_jid"))
@@ -1577,7 +1625,7 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 				fail(err)
 				return
 			}
-			storeOutgoingMessage(client, messageStore, chat, string(resp.ID), resp.Timestamp, msg, captionHint, filepath.Base(mediaPath))
+			storeOutgoingMessage(client, messageStore, chat, string(resp.ID), resp.Timestamp, msg, captionHint, replaceFileExt(filepath.Base(mediaPath), ".webp"))
 			label := "sticker sent"
 			if audioPath != "" {
 				label = "audio sticker sent"

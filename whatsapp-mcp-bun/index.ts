@@ -5,7 +5,7 @@ import catalog from './actions.json';
 import pkg from './package.json';
 import { bridge } from './bridge';
 import { shortId } from './compact';
-import { createDirectoryTools, resolveChatRef, resolveTargetRefAsync, type TargetKind } from './directory';
+import { createDirectoryTools, resolveChatRef, resolveTargetRefAsync, rewriteMentionTags, type TargetKind } from './directory';
 import { createHistoryTools, findMediaMessages, guardReply, quoteFromHistory, resolveMessageId, saveDownloadedMedia, type ReadState } from './history';
 import { findActions, type Action } from './action-help';
 import { actionOutput } from './action-output';
@@ -104,7 +104,7 @@ function createMcpServer() {
   };
 
   const groupDescriptions: Record<string, string> = {
-    message_action: 'Send/edit/forward messages & media. Common: send_message_ex(recipient,message), send_file(recipient,media_path,message?), send_sticker(chat_jid,media_path,audio_path?), reply_with_quote(quoted_message_id,message,chat_jid?), send_reaction(chat_jid,message_id,reaction,sender?), download_media(chat_jid,message_id?,message_ids?,filename?,media_type?,limit?,after?,save_to?) [batch/latest media; media_type supports "image,pdf"|"sticker"|"media"; save_to="downloads"|path]. action=help for all.',
+    message_action: 'Send/edit/forward messages & media. Common: send_message_ex(recipient,message,mentions?,mention_all?), send_file(recipient,media_path,message?,voice_note?,gif?,mentions?,mention_all?), send_sticker(chat_jid,media_path,audio_path?), reply_with_quote(quoted_message_id,message?,chat_jid?,media_path?,mentions?,mention_all?), send_reaction(chat_jid,message_id,reaction,sender?), download_media(chat_jid,message_id?,message_ids?,filename?,media_type?,limit?,after?,part?,save_to?) [batch/latest media; media_type supports "image,pdf"|"sticker"|"media"; part="audio"|"both" for audio stickers; save_to="downloads"|path]. action=help for all.',
     chat_action: 'Organize chats & read state. Common: mark_messages_read(chat_jid,message_ids,sender?), mark_as_unread(chat_jid), archive_chat(chat_jid,archive?), pin_chat(chat_jid,pin?), mute_chat(chat_jid,mute?,duration_hours?). action=help for all.',
     poll: 'Polls: send_poll(chat_jid,question,options,selectable_count?), get_poll_results(poll_id,view?), vote_in_poll(chat_jid,message_id,poll_creator_jid,options).',
     account_action: 'Contacts/account/privacy. Common: is_on_whatsapp(phones), get_user_info(jid), get_profile_picture(jid), get_recent_events(limit?,type?,chat_jid?). action=help for all.',
@@ -168,6 +168,21 @@ function createMcpServer() {
           args.participants.map(value => typeof value === 'string' && value ? resolveParam('participants', value) : value),
         );
       }
+      if (Array.isArray(args.mentions) && args.mentions.length) {
+        const resolvedMentions: Array<{ raw: string; jid: string }> = [];
+        args.mentions = await Promise.all(
+          args.mentions.map(async value => {
+            if (typeof value !== 'string' || !value.trim()) return value;
+            const raw = value.trim().replace(/^@+/, '');
+            const jid = await resolveTargetRefAsync(raw, 'contact');
+            resolvedMentions.push({ raw, jid });
+            return jid;
+          }),
+        );
+        if (typeof args.message === 'string' && args.message) {
+          args.message = rewriteMentionTags(args.message, resolvedMentions);
+        }
+      }
       if (action === 'reply_with_quote') Object.assign(args, quoteFromHistory({
         chat: args.chat_jid as string, id: args.quoted_message_id as string,
         sender: args.quoted_sender as string, text: args.quoted_text as string,
@@ -206,31 +221,54 @@ function createMcpServer() {
           }).map(item => item.id);
 
         const saveTo = typeof args.save_to === 'string' ? args.save_to.trim() : '';
+        const part = typeof args.part === 'string' ? args.part.trim().toLowerCase() : '';
+        const dlPayload = (messageId: string) => (
+          part ? { chat_jid: args.chat_jid, message_id: messageId, part } : { chat_jid: args.chat_jid, message_id: messageId }
+        );
         if (targetIds.length === 1 && explicitIds.length <= 1 && limit <= 1) {
-          const result = await bridge('download', { chat_jid: args.chat_jid, message_id: targetIds[0] });
+          const result = await bridge('download', dlPayload(targetIds[0]));
           const finalPath = saveTo && result.path
             ? saveDownloadedMedia(result.path, result.filename ?? '', saveTo)
             : result.path;
-          return actionOutput(action, { ...result, path: finalPath }, args, detail);
+          const out = actionOutput(action, { ...result, path: finalPath }, args, detail);
+          if (result.audio_path && typeof out === 'object' && out !== null) {
+            const finalAudioPath = saveTo
+              ? saveDownloadedMedia(result.audio_path, result.audio_filename ?? 'sticker_audio.ogg', saveTo)
+              : result.audio_path;
+            return { ...(out as Record<string, unknown>), audio_file: result.audio_filename ?? '', audio_path: finalAudioPath };
+          }
+          return out;
         }
 
         const usedPaths = new Set<string>();
-        const downloaded: Array<{ id: string; file: string; path: string }> = [];
+        const downloaded: Array<{ id: string; file: string; path: string; audio_file?: string; audio_path?: string }> = [];
         const failed: Array<{ id: string; error: string }> = [];
         for (const id of targetIds) {
           try {
-            const res = await bridge('download', { chat_jid: args.chat_jid, message_id: id });
+            const res = await bridge('download', dlPayload(id));
             const finalPath = saveTo && res.path
               ? saveDownloadedMedia(res.path, res.filename ?? '', saveTo, undefined, usedPaths)
               : (res.path ?? '');
-            downloaded.push({ id: shortId(id), file: res.filename ?? '', path: finalPath });
+            const entry: { id: string; file: string; path: string; audio_file?: string; audio_path?: string } = {
+              id: shortId(id), file: res.filename ?? '', path: finalPath,
+            };
+            if (res.audio_path) {
+              entry.audio_file = res.audio_filename ?? '';
+              entry.audio_path = saveTo
+                ? saveDownloadedMedia(res.audio_path, res.audio_filename ?? 'sticker_audio.ogg', saveTo, undefined, usedPaths)
+                : res.audio_path;
+            }
+            downloaded.push(entry);
           } catch (err) {
             failed.push({ id: shortId(id), error: err instanceof Error ? err.message : String(err) });
           }
         }
         if (!downloaded.length && failed.length) throw new Error(failed[0].error);
         if (downloaded.length === 1 && !failed.length && targetIds.length === 1 && !detail) {
-          return { file: downloaded[0].file, path: downloaded[0].path };
+          const first = downloaded[0];
+          return first.audio_path
+            ? { file: first.file, path: first.path, audio_file: first.audio_file, audio_path: first.audio_path }
+            : { file: first.file, path: first.path };
         }
         return failed.length ? { downloaded, failed } : { downloaded };
       }

@@ -5,8 +5,8 @@ export type Action = { description: string; params: Record<string, Param> };
 type Catalog = Record<string, Record<string, Action>>;
 
 const aliases: Record<string, string> = {
-  send_message_ex: 'enviar mensaje texto escribir send text',
-  send_file: 'enviar archivo foto documento audio nota voz adjuntar upload attachment',
+  send_message_ex: 'enviar mensaje texto escribir mencionar arroba todos send text mention',
+  send_file: 'enviar archivo foto documento audio nota voz voice gif adjuntar upload attachment',
   send_sticker: 'enviar sticker pegatina calcomania audio sticker webp',
   download_media: 'descargar archivo foto documento pdf sticker ultimo descargas downloads guardar download attachment save',
   reply_with_quote: 'responder citar cita reply quote',
