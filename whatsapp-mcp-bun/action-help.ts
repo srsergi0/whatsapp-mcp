@@ -6,8 +6,9 @@ type Catalog = Record<string, Record<string, Action>>;
 
 const aliases: Record<string, string> = {
   send_message_ex: 'enviar mensaje texto escribir send text',
-  send_file: 'enviar archivo foto documento adjuntar upload attachment',
-  download_media: 'descargar archivo foto documento pdf ultimo descargas downloads guardar download attachment save',
+  send_file: 'enviar archivo foto documento audio nota voz adjuntar upload attachment',
+  send_sticker: 'enviar sticker pegatina calcomania audio sticker webp',
+  download_media: 'descargar archivo foto documento pdf sticker ultimo descargas downloads guardar download attachment save',
   reply_with_quote: 'responder citar cita reply quote',
   send_reaction: 'reaccionar reaccion emoji',
   mark_messages_read: 'marcar leido leer',

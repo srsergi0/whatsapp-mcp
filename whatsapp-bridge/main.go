@@ -244,42 +244,21 @@ func (store *MessageStore) GetChats() (map[string]time.Time, error) {
 	return chats, nil
 }
 
-// Unwrap WhatsApp container messages (ephemeral, view-once, document-with-caption, edited).
+// Unwrap WhatsApp container messages (ephemeral, view-once, audio/lottie sticker, document-with-caption, edited, etc.).
 func unwrapMessage(msg *waProto.Message) *waProto.Message {
-	for i := 0; i < 6 && msg != nil; i++ {
-		if inner := msg.GetEphemeralMessage().GetMessage(); inner != nil {
-			msg = inner
-			continue
-		}
-		if inner := msg.GetViewOnceMessage().GetMessage(); inner != nil {
-			msg = inner
-			continue
-		}
-		if inner := msg.GetViewOnceMessageV2().GetMessage(); inner != nil {
-			msg = inner
-			continue
-		}
-		if inner := msg.GetDocumentWithCaptionMessage().GetMessage(); inner != nil {
-			msg = inner
-			continue
-		}
-		if inner := msg.GetEditedMessage().GetMessage(); inner != nil {
-			msg = inner
-			continue
-		}
-		break
+	if msg == nil {
+		return nil
 	}
-	return msg
+	return events.UnwrapMessage(msg)
 }
 
-// Extract text content (or media caption) from a message
+// Extract text content (caption or human-readable summary for non-text messages) from a message.
 func extractTextContent(msg *waProto.Message) string {
 	msg = unwrapMessage(msg)
 	if msg == nil {
 		return ""
 	}
 
-	// Try to get text content
 	if text := msg.GetConversation(); text != "" {
 		return text
 	} else if extendedText := msg.GetExtendedTextMessage(); extendedText != nil {
@@ -290,9 +269,70 @@ func extractTextContent(msg *waProto.Message) string {
 		return vid.GetCaption()
 	} else if doc := msg.GetDocumentMessage(); doc != nil && doc.GetCaption() != "" {
 		return doc.GetCaption()
+	} else if stk := msg.GetStickerMessage(); stk != nil {
+		if aud := stk.GetAudioMessage(); aud != nil {
+			if secs := aud.GetSeconds(); secs > 0 {
+				return fmt.Sprintf("[audio sticker %ds]", secs)
+			}
+			return "[audio sticker]"
+		}
+	} else if loc := msg.GetLocationMessage(); loc != nil {
+		label := fmt.Sprintf("[location %.6f,%.6f", loc.GetDegreesLatitude(), loc.GetDegreesLongitude())
+		if n := strings.TrimSpace(loc.GetName()); n != "" {
+			label += " " + n
+		}
+		if a := strings.TrimSpace(loc.GetAddress()); a != "" {
+			label += " - " + a
+		}
+		return label + "]"
+	} else if live := msg.GetLiveLocationMessage(); live != nil {
+		label := fmt.Sprintf("[live location %.6f,%.6f", live.GetDegreesLatitude(), live.GetDegreesLongitude())
+		if c := strings.TrimSpace(live.GetCaption()); c != "" {
+			label += " " + c
+		}
+		return label + "]"
+	} else if c := msg.GetContactMessage(); c != nil {
+		return fmt.Sprintf("[contact %s]", strings.TrimSpace(c.GetDisplayName()))
+	} else if ca := msg.GetContactsArrayMessage(); ca != nil {
+		names := []string{}
+		for _, item := range ca.GetContacts() {
+			if n := strings.TrimSpace(item.GetDisplayName()); n != "" {
+				names = append(names, n)
+			}
+		}
+		if len(names) > 0 {
+			return fmt.Sprintf("[contacts %s]", strings.Join(names, ", "))
+		}
+		return "[contacts]"
+	} else if poll := firstPollCreation(msg); poll != nil {
+		opts := []string{}
+		for _, o := range poll.GetOptions() {
+			if n := strings.TrimSpace(o.GetOptionName()); n != "" {
+				opts = append(opts, n)
+			}
+		}
+		if len(opts) > 0 {
+			return fmt.Sprintf("[poll] %s: %s", poll.GetName(), strings.Join(opts, " | "))
+		}
+		return fmt.Sprintf("[poll] %s", poll.GetName())
+	} else if ev := msg.GetEventMessage(); ev != nil {
+		if d := strings.TrimSpace(ev.GetDescription()); d != "" {
+			return fmt.Sprintf("[event] %s - %s", ev.GetName(), d)
+		}
+		return fmt.Sprintf("[event] %s", ev.GetName())
 	}
 
 	return ""
+}
+
+func firstPollCreation(msg *waProto.Message) *waProto.PollCreationMessage {
+	if p := msg.GetPollCreationMessage(); p != nil {
+		return p
+	}
+	if p := msg.GetPollCreationMessageV2(); p != nil {
+		return p
+	}
+	return msg.GetPollCreationMessageV3()
 }
 
 // SendMessageResponse represents the response for the send message API
@@ -311,6 +351,11 @@ type SendMessageRequest struct {
 
 // Function to send a WhatsApp message
 func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string) (bool, string, string) {
+	return sendWhatsAppMessageWithName(client, messageStore, recipient, message, mediaPath, "")
+}
+
+// sendWhatsAppMessageWithName sends a text or media message with an optional clean display filename override (used by forward_message).
+func sendWhatsAppMessageWithName(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, overrideName string) (bool, string, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp", ""
 	}
@@ -350,6 +395,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		fileExt := strings.TrimPrefix(strings.ToLower(filepath.Ext(mediaPath)), ".")
 		var mediaType whatsmeow.MediaType
 		var mimeType string
+		isVoiceNote := false
 
 		// Handle different media types
 		switch fileExt {
@@ -367,10 +413,10 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 			mediaType = whatsmeow.MediaImage
 			mimeType = "image/webp"
 
-		// Audio types
-		case "ogg":
+		// Audio types (.ogg/.opus -> PTT voice note; .mp3/.m4a/.aac/.wav/.flac -> audio player)
+		case "ogg", "opus", "mp3", "m4a", "aac", "wav", "flac":
 			mediaType = whatsmeow.MediaAudio
-			mimeType = "audio/ogg; codecs=opus"
+			mimeType, isVoiceNote, _ = audioMimeForExt(fileExt)
 
 		// Video types
 		case "mp4":
@@ -382,6 +428,12 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		case "mov":
 			mediaType = whatsmeow.MediaVideo
 			mimeType = "video/quicktime"
+		case "mkv":
+			mediaType = whatsmeow.MediaVideo
+			mimeType = "video/x-matroska"
+		case "webm":
+			mediaType = whatsmeow.MediaVideo
+			mimeType = "video/webm"
 
 		// Document types (for any other file type)
 		default:
@@ -443,21 +495,30 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 				FileLength:    &resp.FileLength,
 			}
 		case whatsmeow.MediaAudio:
-			// Handle ogg audio files
-			var seconds uint32 = 30 // Default fallback
-			var waveform []byte = nil
+			var seconds uint32 = 30
+			var waveform []byte
 
-			// Try to analyze the ogg file
 			if strings.Contains(mimeType, "ogg") {
-				analyzedSeconds, analyzedWaveform, err := analyzeOggOpus(mediaData)
-				if err == nil {
+				if analyzedSeconds, analyzedWaveform, aerr := analyzeOggOpus(mediaData); aerr == nil {
 					seconds = analyzedSeconds
 					waveform = analyzedWaveform
 				} else {
-					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err), ""
+					fmt.Printf("Warning: Ogg Opus analysis fallback (%v)\n", aerr)
+					seconds = uint32(len(mediaData) / 2000)
+					if seconds < 1 {
+						seconds = 1
+					} else if seconds > 300 {
+						seconds = 300
+					}
+					waveform = placeholderWaveform(seconds)
 				}
 			} else {
-				fmt.Printf("Not an Ogg Opus file: %s\n", mimeType)
+				seconds = uint32(len(mediaData) / 8000)
+				if seconds < 1 {
+					seconds = 1
+				} else if seconds > 300 {
+					seconds = 300
+				}
 			}
 
 			msg.AudioMessage = &waProto.AudioMessage{
@@ -469,7 +530,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 				FileSHA256:    resp.FileSHA256,
 				FileLength:    &resp.FileLength,
 				Seconds:       proto.Uint32(seconds),
-				PTT:           proto.Bool(true),
+				PTT:           proto.Bool(isVoiceNote),
 				Waveform:      waveform,
 			}
 		case whatsmeow.MediaVideo:
@@ -484,7 +545,10 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 				FileLength:    &resp.FileLength,
 			}
 		case whatsmeow.MediaDocument:
-			baseName := filepath.Base(mediaPath)
+			baseName := overrideName
+			if baseName == "" {
+				baseName = filepath.Base(mediaPath)
+			}
 			msg.DocumentMessage = &waProto.DocumentMessage{
 				Title:         proto.String(baseName),
 				FileName:      proto.String(baseName),
@@ -509,11 +573,11 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		return false, fmt.Sprintf("Error sending message: %v", err), ""
 	}
 
-	overrideName := ""
-	if mediaPath != "" {
-		overrideName = filepath.Base(mediaPath)
+	storedName := overrideName
+	if storedName == "" && mediaPath != "" {
+		storedName = filepath.Base(mediaPath)
 	}
-	storeOutgoingMessage(client, messageStore, recipientJID, string(resp.ID), resp.Timestamp, msg, message, overrideName)
+	storeOutgoingMessage(client, messageStore, recipientJID, string(resp.ID), resp.Timestamp, msg, message, storedName)
 
 	return true, fmt.Sprintf("Message sent to %s", recipient), string(resp.ID)
 }
@@ -569,6 +633,13 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 		return "document", filename,
 			preferredMediaLocation(doc.GetURL(), doc.GetDirectPath()),
 			doc.GetMediaKey(), doc.GetFileSHA256(), doc.GetFileEncSHA256(), doc.GetFileLength()
+	}
+
+	// Check for sticker message (regular, animated, Lottie, or audio sticker)
+	if stk := msg.GetStickerMessage(); stk != nil {
+		return "sticker", "sticker_" + time.Now().Format("20060102_150405") + ".webp",
+			preferredMediaLocation(stk.GetURL(), stk.GetDirectPath()),
+			stk.GetMediaKey(), stk.GetFileSHA256(), stk.GetFileEncSHA256(), stk.GetFileLength()
 	}
 
 	return "", "", "", nil, nil, nil, 0
@@ -655,6 +726,30 @@ func (store *MessageStore) StoreMediaInfo(id, chatJID, url string, mediaKey, fil
 	_, err := store.db.Exec(
 		"UPDATE messages SET url = ?, media_key = ?, file_sha256 = ?, file_enc_sha256 = ?, file_length = ? WHERE id = ? AND chat_jid = ?",
 		url, mediaKey, fileSHA256, fileEncSHA256, fileLength, id, chatJID,
+	)
+	return err
+}
+
+// UpdateMessageContent updates a stored message's text after an edit.
+func (store *MessageStore) UpdateMessageContent(id, chatJID, newContent string) error {
+	if store == nil || id == "" || chatJID == "" {
+		return nil
+	}
+	_, err := store.db.Exec(
+		"UPDATE messages SET content = ? WHERE id = ? AND chat_jid = ?",
+		newContent, id, chatJID,
+	)
+	return err
+}
+
+// MarkMessageRevoked marks a stored message as deleted and clears media metadata so it won't be downloaded as active media.
+func (store *MessageStore) MarkMessageRevoked(id, chatJID string) error {
+	if store == nil || id == "" || chatJID == "" {
+		return nil
+	}
+	_, err := store.db.Exec(
+		"UPDATE messages SET content = '[deleted]', media_type = '', filename = '', url = '', media_key = NULL, file_sha256 = NULL, file_enc_sha256 = NULL, file_length = 0 WHERE id = ? AND chat_jid = ?",
+		id, chatJID,
 	)
 	return err
 }
@@ -785,7 +880,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	// Create a downloader that implements DownloadableMessage
 	var waMediaType whatsmeow.MediaType
 	switch mediaType {
-	case "image":
+	case "image", "sticker":
 		waMediaType = whatsmeow.MediaImage
 	case "video":
 		waMediaType = whatsmeow.MediaVideo
@@ -1025,12 +1120,26 @@ func main() {
 	client.AddEventHandler(func(evt interface{}) {
 		switch v := evt.(type) {
 		case *events.Message:
-			// Log revocations and poll votes (events feature)
-			if pm := v.Message.GetProtocolMessage(); pm != nil && pm.GetType() == waProto.ProtocolMessage_REVOKE {
-				logEvent("revoke", map[string]interface{}{
-					"chat_jid": v.Info.Chat.String(), "sender": v.Info.Sender.String(),
-					"revoked_id": pm.GetKey().GetID(),
-				})
+			// Log revocations/edits and sync them into local messages.db
+			if pm := v.Message.GetProtocolMessage(); pm != nil {
+				switch pm.GetType() {
+				case waProto.ProtocolMessage_REVOKE:
+					revokedID := pm.GetKey().GetID()
+					logEvent("revoke", map[string]interface{}{
+						"chat_jid": v.Info.Chat.String(), "sender": v.Info.Sender.String(),
+						"revoked_id": revokedID,
+					})
+					if err := messageStore.MarkMessageRevoked(revokedID, v.Info.Chat.String()); err != nil {
+						logger.Warnf("Failed to mark revoked message %s: %v", revokedID, err)
+					}
+				case waProto.ProtocolMessage_MESSAGE_EDIT:
+					targetID := pm.GetKey().GetID()
+					if editedText := extractTextContent(pm.GetEditedMessage()); editedText != "" {
+						if err := messageStore.UpdateMessageContent(targetID, v.Info.Chat.String(), editedText); err != nil {
+							logger.Warnf("Failed to update edited message %s: %v", targetID, err)
+						}
+					}
+				}
 			}
 			if v.Message.GetPollUpdateMessage() != nil {
 				if vote, verr := client.DecryptPollVote(context.Background(), v); verr == nil && vote != nil {
@@ -1279,14 +1388,10 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					continue
 				}
 
-				// Extract text content
+				// Extract text content (including captions, locations, contacts, polls, audio stickers, wrapped messages)
 				var content string
 				if msg.Message.Message != nil {
-					if conv := msg.Message.Message.GetConversation(); conv != "" {
-						content = conv
-					} else if ext := msg.Message.Message.GetExtendedTextMessage(); ext != nil {
-						content = ext.GetText()
-					}
+					content = extractTextContent(msg.Message.Message)
 				}
 
 				// Extract media info

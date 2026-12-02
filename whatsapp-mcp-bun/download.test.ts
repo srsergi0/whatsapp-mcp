@@ -206,3 +206,29 @@ describe('resolveTargetRefAsync', () => {
     expect(resolved).toBe('120363430596318285@g.us');
   });
 });
+
+describe('sticker media filter', () => {
+  test('matches sticker aliases in normalizeMediaFilters and findMediaMessages', () => {
+    expect(normalizeMediaFilters('stickers')).toEqual({ mediaType: 'sticker', filenameFilters: [] });
+    expect(normalizeMediaFilters('pegatina')).toEqual({ mediaType: 'sticker', filenameFilters: [] });
+
+    const { dir, msgDb, waDb } = makeTempStore();
+    try {
+      msgDb.query('INSERT INTO chats VALUES (?, ?, ?)').run('120363430596318285@g.us', 'TCEOS', '2026-12-02 11:00:00-05:00');
+      msgDb.query('INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        'STK001AAAABBBB', '120363430596318285@g.us', '51955141614@s.whatsapp.net', '[audio sticker 3s]',
+        '2026-12-02 11:05:00-05:00', 0, 'sticker', 'sticker_20261202_110500.webp', 'https://example.com/stk',
+      );
+      msgDb.query('INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        'IMG001AAAABBBB', '120363430596318285@g.us', '51955141614@s.whatsapp.net', '',
+        '2026-12-02 11:06:00-05:00', 0, 'image', 'photo.jpg', 'https://example.com/img',
+      );
+    } finally {
+      msgDb.close();
+      waDb.close();
+    }
+
+    const stickers = findMediaMessages({ chat_jid: 'TCEOS', media_type: 'sticker', limit: 5 }, dir);
+    expect(stickers.map(m => m.id)).toEqual(['STK001AAAABBBB']);
+  });
+});

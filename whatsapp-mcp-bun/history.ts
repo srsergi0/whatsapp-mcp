@@ -79,7 +79,7 @@ const messageQuery = z.object({
   before: dateBoundary.describe('Date inclusive; timestamp exclusive.').optional(),
   after_message_id: z.string().min(1).describe('Full or #short ID; requires a chat.').optional(),
   unseen_only: z.boolean().default(false).describe('Read newer messages since this client last read the chat.'),
-  media_type: z.string().trim().min(1).describe('image, video, audio, document, text, media (any attachment), or comma-separated (e.g. image,pdf).').optional(),
+  media_type: z.string().trim().min(1).describe('image, video, audio, document, sticker, text, media (any attachment), or comma-separated (e.g. image,pdf).').optional(),
   filename: z.string().trim().min(1).optional(),
   limit: z.number().int().min(1).max(100).default(20),
   offset: z.number().int().min(0).default(0),
@@ -145,6 +145,7 @@ const MEDIA_TYPE_ALIASES: Record<string, string> = {
   video: 'video', videos: 'video', vid: 'video',
   audio: 'audio', audios: 'audio', voice: 'audio', voz: 'audio', nota: 'audio',
   document: 'document', documents: 'document', doc: 'document', documento: 'document', documentos: 'document', file: 'document', files: 'document', archivo: 'document', archivos: 'document',
+  sticker: 'sticker', stickers: 'sticker', pegatina: 'sticker', pegatinas: 'sticker', calcomania: 'sticker', calcomanias: 'sticker', webp: 'sticker',
   text: 'text', texto: 'text',
 };
 

@@ -12,12 +12,14 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/appstate"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
@@ -327,13 +329,16 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 				fail(err)
 				return
 			}
-			newMsg := &waProto.Message{Conversation: proto.String(pStr(p, "new_text"))}
-			msg := client.BuildEdit(chat, types.MessageID(pStr(p, "message_id")), newMsg)
+			msgID := pStr(p, "message_id")
+			newText := pStr(p, "new_text")
+			newMsg := &waProto.Message{Conversation: proto.String(newText)}
+			msg := client.BuildEdit(chat, types.MessageID(msgID), newMsg)
 			resp, err := client.SendMessage(ctx, chat, msg)
 			if err != nil {
 				fail(err)
 				return
 			}
+			_ = messageStore.UpdateMessageContent(msgID, chat.String(), newText)
 			writeAction(w, true, "message edited", nil, string(resp.ID))
 
 		case "revoke_message":
@@ -342,11 +347,13 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 				fail(err)
 				return
 			}
-			resp, err := client.RevokeMessage(ctx, chat, types.MessageID(pStr(p, "message_id")))
+			msgID := pStr(p, "message_id")
+			resp, err := client.RevokeMessage(ctx, chat, types.MessageID(msgID))
 			if err != nil {
 				fail(err)
 				return
 			}
+			_ = messageStore.MarkMessageRevoked(msgID, chat.String())
 			writeAction(w, true, "message revoked", nil, string(resp.ID))
 
 		case "send_poll":
@@ -426,8 +433,6 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 			writeAction(w, true, "reply sent", nil, string(resp.ID))
 
 		case "forward_message":
-			// Text-only forward: the local store keeps text content, not the
-			// original protobuf, so we re-send the stored text.
 			chat, err := parseJID(pStr(p, "chat_jid"))
 			if err != nil {
 				fail(err)
@@ -438,30 +443,70 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 				fail(err)
 				return
 			}
-			msgs, err := messageStore.GetMessages(chat.String(), 200)
-			if err != nil {
-				fail(err)
-				return
-			}
-			var content string
-			for _, m := range msgs {
-				_ = m
-			}
-			// GetMessages does not return IDs; query directly.
-			row := messageStore.db.QueryRow("SELECT content FROM messages WHERE id=? AND chat_jid=?", pStr(p, "message_id"), chat.String())
-			if err := row.Scan(&content); err != nil {
+			msgID := pStr(p, "message_id")
+			var content, mediaType, origFilename string
+			row := messageStore.db.QueryRow(
+				"SELECT coalesce(content,''), coalesce(media_type,''), coalesce(filename,'') FROM messages WHERE id=? AND chat_jid=?",
+				msgID, chat.String(),
+			)
+			if err := row.Scan(&content, &mediaType, &origFilename); err != nil {
 				fail(fmt.Errorf("message not found in local store: %v", err))
 				return
 			}
-			if content == "" {
-				fail(fmt.Errorf("message has no text content to forward (media forwarding not supported from local store)"))
+			if mediaType != "" {
+				okDL, _, dlName, dlPath, dlErr := downloadMedia(client, messageStore, msgID, chat.String())
+				if !okDL || dlErr != nil {
+					fail(fmt.Errorf("failed to download media for forwarding: %v", dlErr))
+					return
+				}
+				if origFilename == "" {
+					origFilename = dlName
+				}
+				if mediaType == "sticker" {
+					data, isAnimated, serr := prepareStickerBytes(dlPath)
+					if serr != nil {
+						fail(serr)
+						return
+					}
+					up, uerr := client.Upload(ctx, data, whatsmeow.MediaImage)
+					if uerr != nil {
+						fail(uerr)
+						return
+					}
+					stkMsg := &waProto.Message{StickerMessage: &waProto.StickerMessage{
+						URL: &up.URL, FileSHA256: up.FileSHA256, FileEncSHA256: up.FileEncSHA256,
+						MediaKey: up.MediaKey, Mimetype: proto.String("image/webp"),
+						DirectPath: &up.DirectPath, FileLength: &up.FileLength,
+						IsAnimated: proto.Bool(isAnimated),
+					}}
+					resp, serr := client.SendMessage(ctx, target, stkMsg)
+					if serr != nil {
+						fail(serr)
+						return
+					}
+					storeOutgoingMessage(client, messageStore, target, string(resp.ID), resp.Timestamp, stkMsg, "", origFilename)
+					writeAction(w, true, "forwarded (sticker)", nil, string(resp.ID))
+					return
+				}
+				sentOK, sendMsg, newID := sendWhatsAppMessageWithName(client, messageStore, target.String(), content, dlPath, origFilename)
+				if !sentOK {
+					fail(fmt.Errorf("%s", sendMsg))
+					return
+				}
+				writeAction(w, true, fmt.Sprintf("forwarded (%s)", mediaType), nil, newID)
 				return
 			}
-			resp, err := client.SendMessage(ctx, target, &waProto.Message{Conversation: proto.String(content)})
+			if content == "" {
+				fail(fmt.Errorf("message has no text or media content to forward"))
+				return
+			}
+			fwdMsg := &waProto.Message{Conversation: proto.String(content)}
+			resp, err := client.SendMessage(ctx, target, fwdMsg)
 			if err != nil {
 				fail(err)
 				return
 			}
+			storeOutgoingMessage(client, messageStore, target, string(resp.ID), resp.Timestamp, fwdMsg, content, "")
 			writeAction(w, true, "forwarded (text)", nil, string(resp.ID))
 
 		case "send_chat_presence":
@@ -1478,7 +1523,8 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 				fail(err)
 				return
 			}
-			data, err := os.ReadFile(pStr(p, "media_path"))
+			mediaPath := pStr(p, "media_path")
+			data, isAnimated, err := prepareStickerBytes(mediaPath)
 			if err != nil {
 				fail(err)
 				return
@@ -1488,17 +1534,55 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 				fail(err)
 				return
 			}
-			msg := &waProto.Message{StickerMessage: &waProto.StickerMessage{
+			stickerMsg := &waProto.StickerMessage{
 				URL: &up.URL, FileSHA256: up.FileSHA256, FileEncSHA256: up.FileEncSHA256,
 				MediaKey: up.MediaKey, Mimetype: proto.String("image/webp"),
 				DirectPath: &up.DirectPath, FileLength: &up.FileLength,
-			}}
+				IsAnimated: proto.Bool(isAnimated),
+			}
+			audioPath := pStr(p, "audio_path")
+			var msg *waProto.Message
+			var captionHint string
+			if audioPath != "" {
+				audioBytes, audioMime, audioSecs, waveform, aerr := prepareStickerAudioBytes(audioPath)
+				if aerr != nil {
+					fail(fmt.Errorf("failed to prepare sticker audio: %w", aerr))
+					return
+				}
+				audUp, aerr := client.Upload(ctx, audioBytes, whatsmeow.MediaAudio)
+				if aerr != nil {
+					fail(fmt.Errorf("failed to upload sticker audio: %w", aerr))
+					return
+				}
+				stickerMsg.Audio = &waE2E.StickerMessage_AudioMessage{
+					AudioMessage: &waProto.AudioMessage{
+						URL: &audUp.URL, DirectPath: &audUp.DirectPath,
+						MediaKey: audUp.MediaKey, FileSHA256: audUp.FileSHA256,
+						FileEncSHA256: audUp.FileEncSHA256, FileLength: &audUp.FileLength,
+						Mimetype: proto.String(audioMime), Seconds: proto.Uint32(audioSecs),
+						PTT: proto.Bool(false), Waveform: waveform,
+					},
+				}
+				msg = &waProto.Message{
+					AudioStickerMessage: &waProto.FutureProofMessage{
+						Message: &waProto.Message{StickerMessage: stickerMsg},
+					},
+				}
+				captionHint = fmt.Sprintf("[audio sticker %ds]", audioSecs)
+			} else {
+				msg = &waProto.Message{StickerMessage: stickerMsg}
+			}
 			resp, err := client.SendMessage(ctx, chat, msg)
 			if err != nil {
 				fail(err)
 				return
 			}
-			writeAction(w, true, "sticker sent", nil, string(resp.ID))
+			storeOutgoingMessage(client, messageStore, chat, string(resp.ID), resp.Timestamp, msg, captionHint, filepath.Base(mediaPath))
+			label := "sticker sent"
+			if audioPath != "" {
+				label = "audio sticker sent"
+			}
+			writeAction(w, true, label, map[string]interface{}{"animated": isAnimated, "has_audio": audioPath != ""}, string(resp.ID))
 
 		case "send_view_once":
 			chat, err := parseJID(pStr(p, "chat_jid"))
@@ -1506,12 +1590,14 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 				fail(err)
 				return
 			}
-			data, err := os.ReadFile(pStr(p, "media_path"))
+			mediaPath := pStr(p, "media_path")
+			data, err := os.ReadFile(mediaPath)
 			if err != nil {
 				fail(err)
 				return
 			}
-			isVideo := strings.HasSuffix(strings.ToLower(pStr(p, "media_path")), ".mp4")
+			isVideo, mimeType := detectImageOrVideoMime(mediaPath)
+			caption := pStr(p, "caption")
 			var msg *waProto.Message
 			if isVideo {
 				up, err := client.Upload(ctx, data, whatsmeow.MediaVideo)
@@ -1520,7 +1606,7 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 					return
 				}
 				msg = &waProto.Message{VideoMessage: &waProto.VideoMessage{
-					Caption: proto.String(pStr(p, "caption")), Mimetype: proto.String("video/mp4"),
+					Caption: proto.String(caption), Mimetype: proto.String(mimeType),
 					URL: &up.URL, FileSHA256: up.FileSHA256, FileEncSHA256: up.FileEncSHA256,
 					MediaKey: up.MediaKey, DirectPath: &up.DirectPath, FileLength: &up.FileLength,
 					ViewOnce: proto.Bool(true),
@@ -1532,7 +1618,7 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 					return
 				}
 				msg = &waProto.Message{ImageMessage: &waProto.ImageMessage{
-					Caption: proto.String(pStr(p, "caption")), Mimetype: proto.String("image/jpeg"),
+					Caption: proto.String(caption), Mimetype: proto.String(mimeType),
 					URL: &up.URL, FileSHA256: up.FileSHA256, FileEncSHA256: up.FileEncSHA256,
 					MediaKey: up.MediaKey, DirectPath: &up.DirectPath, FileLength: &up.FileLength,
 					ViewOnce: proto.Bool(true),
@@ -1543,15 +1629,18 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 				fail(err)
 				return
 			}
+			storeOutgoingMessage(client, messageStore, chat, string(resp.ID), resp.Timestamp, msg, caption, filepath.Base(mediaPath))
 			writeAction(w, true, "view-once media sent", nil, string(resp.ID))
 
 		case "post_status_media":
-			data, err := os.ReadFile(pStr(p, "media_path"))
+			mediaPath := pStr(p, "media_path")
+			data, err := os.ReadFile(mediaPath)
 			if err != nil {
 				fail(err)
 				return
 			}
-			isVideo := strings.HasSuffix(strings.ToLower(pStr(p, "media_path")), ".mp4")
+			isVideo, mimeType := detectImageOrVideoMime(mediaPath)
+			caption := pStr(p, "caption")
 			var msg *waProto.Message
 			if isVideo {
 				up, err := client.Upload(ctx, data, whatsmeow.MediaVideo)
@@ -1560,7 +1649,7 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 					return
 				}
 				msg = &waProto.Message{VideoMessage: &waProto.VideoMessage{
-					Caption: proto.String(pStr(p, "caption")), Mimetype: proto.String("video/mp4"),
+					Caption: proto.String(caption), Mimetype: proto.String(mimeType),
 					URL: &up.URL, FileSHA256: up.FileSHA256, FileEncSHA256: up.FileEncSHA256,
 					MediaKey: up.MediaKey, DirectPath: &up.DirectPath, FileLength: &up.FileLength,
 				}}
@@ -1571,7 +1660,7 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 					return
 				}
 				msg = &waProto.Message{ImageMessage: &waProto.ImageMessage{
-					Caption: proto.String(pStr(p, "caption")), Mimetype: proto.String("image/jpeg"),
+					Caption: proto.String(caption), Mimetype: proto.String(mimeType),
 					URL: &up.URL, FileSHA256: up.FileSHA256, FileEncSHA256: up.FileEncSHA256,
 					MediaKey: up.MediaKey, DirectPath: &up.DirectPath, FileLength: &up.FileLength,
 				}}

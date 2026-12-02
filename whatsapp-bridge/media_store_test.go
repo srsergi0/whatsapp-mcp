@@ -6,6 +6,7 @@ import (
 	"time"
 
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -137,5 +138,129 @@ func TestUnwrapAndExtractMediaInfoWithDirectPathFallback(t *testing.T) {
 	mediaType, filename, loc, mk, _, _, _ := extractMediaInfo(wrapped)
 	if mediaType != "document" || filename != "invoice.pdf" || loc != dp || len(mk) != 3 {
 		t.Fatalf("extractMediaInfo = (%q, %q, %q, len=%d), want (document, invoice.pdf, %q, 3)", mediaType, filename, loc, len(mk), dp)
+	}
+}
+
+func TestExtractStickerAndAudioSticker(t *testing.T) {
+	dp := "/v/t62.15575-24/stk_n.enc?ccb=11-4&oh=sig&oe=exp&_nc_sid=5e03e0&mms3=true"
+	audioStk := &waProto.Message{
+		AudioStickerMessage: &waProto.FutureProofMessage{
+			Message: &waProto.Message{
+				StickerMessage: &waProto.StickerMessage{
+					DirectPath: proto.String(dp),
+					MediaKey:   []byte{9, 8, 7},
+					Audio: &waE2E.StickerMessage_AudioMessage{
+						AudioMessage: &waProto.AudioMessage{
+							Seconds: proto.Uint32(4),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	if got := extractTextContent(audioStk); got != "[audio sticker 4s]" {
+		t.Fatalf("extractTextContent(audioSticker) = %q, want %q", got, "[audio sticker 4s]")
+	}
+	mt, fn, loc, mk, _, _, _ := extractMediaInfo(audioStk)
+	if mt != "sticker" || loc != dp || len(mk) != 3 || fn == "" {
+		t.Fatalf("extractMediaInfo(audioSticker) = (%q, %q, %q, len=%d)", mt, fn, loc, len(mk))
+	}
+}
+
+func TestExtractNonTextSummaries(t *testing.T) {
+	loc := &waProto.Message{
+		LocationMessage: &waProto.LocationMessage{
+			DegreesLatitude:  proto.Float64(-12.046374),
+			DegreesLongitude: proto.Float64(-77.042793),
+			Name:             proto.String("Lima"),
+		},
+	}
+	if got := extractTextContent(loc); got != "[location -12.046374,-77.042793 Lima]" {
+		t.Fatalf("location = %q", got)
+	}
+
+	contact := &waProto.Message{
+		ContactMessage: &waProto.ContactMessage{DisplayName: proto.String("Ana Perez")},
+	}
+	if got := extractTextContent(contact); got != "[contact Ana Perez]" {
+		t.Fatalf("contact = %q", got)
+	}
+
+	poll := &waProto.Message{
+		PollCreationMessage: &waProto.PollCreationMessage{
+			Name: proto.String("Almuerzo?"),
+			Options: []*waProto.PollCreationMessage_Option{
+				{OptionName: proto.String("Ceviche")},
+				{OptionName: proto.String("Pollo")},
+			},
+		},
+	}
+	if got := extractTextContent(poll); got != "[poll] Almuerzo?: Ceviche | Pollo" {
+		t.Fatalf("poll = %q", got)
+	}
+}
+
+func TestWebPAndMediaHelpers(t *testing.T) {
+	// Static WebP (VP8 chunk)
+	staticWebP := append([]byte("RIFF\x10\x00\x00\x00WEBPVP8 "), make([]byte, 8)...)
+	if !isWebP(staticWebP) || isAnimatedWebP(staticWebP) {
+		t.Fatalf("staticWebP detection failed: isWebP=%v animated=%v", isWebP(staticWebP), isAnimatedWebP(staticWebP))
+	}
+	// Animated WebP (VP8X with animation flag 0x02)
+	animWebP := []byte{
+		'R', 'I', 'F', 'F', 22, 0, 0, 0, 'W', 'E', 'B', 'P',
+		'V', 'P', '8', 'X', 10, 0, 0, 0, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	}
+	if !isWebP(animWebP) || !isAnimatedWebP(animWebP) {
+		t.Fatalf("animWebP detection failed: isWebP=%v animated=%v", isWebP(animWebP), isAnimatedWebP(animWebP))
+	}
+
+	if mime, ptt, ok := audioMimeForExt("mp3"); !ok || mime != "audio/mpeg" || ptt {
+		t.Fatalf("audioMimeForExt(mp3) = (%q, %v, %v)", mime, ptt, ok)
+	}
+	if mime, ptt, ok := audioMimeForExt(".ogg"); !ok || mime != "audio/ogg; codecs=opus" || !ptt {
+		t.Fatalf("audioMimeForExt(.ogg) = (%q, %v, %v)", mime, ptt, ok)
+	}
+	if isVid, mime := detectImageOrVideoMime("photo.png"); isVid || mime != "image/png" {
+		t.Fatalf("detectImageOrVideoMime(photo.png) = (%v, %q)", isVid, mime)
+	}
+	if isVid, mime := detectImageOrVideoMime("clip.mov"); !isVid || mime != "video/quicktime" {
+		t.Fatalf("detectImageOrVideoMime(clip.mov) = (%v, %q)", isVid, mime)
+	}
+}
+
+func TestUpdateMessageContentAndMarkRevoked(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+	_, err = db.Exec(`CREATE TABLE messages (
+		id TEXT, chat_jid TEXT, sender TEXT, content TEXT, timestamp TIMESTAMP, is_from_me BOOLEAN,
+		media_type TEXT, filename TEXT, url TEXT, media_key BLOB, file_sha256 BLOB, file_enc_sha256 BLOB, file_length INTEGER,
+		PRIMARY KEY (id, chat_jid)
+	);`)
+	if err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	store := &MessageStore{db: db}
+	if err := store.StoreMessage("MSG1", "chat@g.us", "me", "original", time.Now(), true, "image", "a.jpg", "https://x", []byte{1}, []byte{2}, []byte{3}, 10); err != nil {
+		t.Fatalf("StoreMessage: %v", err)
+	}
+	if err := store.UpdateMessageContent("MSG1", "chat@g.us", "edited text"); err != nil {
+		t.Fatalf("UpdateMessageContent: %v", err)
+	}
+	var content, mt string
+	_ = db.QueryRow("SELECT content, media_type FROM messages WHERE id='MSG1'").Scan(&content, &mt)
+	if content != "edited text" || mt != "image" {
+		t.Fatalf("after edit: content=%q mt=%q", content, mt)
+	}
+	if err := store.MarkMessageRevoked("MSG1", "chat@g.us"); err != nil {
+		t.Fatalf("MarkMessageRevoked: %v", err)
+	}
+	_ = db.QueryRow("SELECT content, media_type FROM messages WHERE id='MSG1'").Scan(&content, &mt)
+	if content != "[deleted]" || mt != "" {
+		t.Fatalf("after revoke: content=%q mt=%q", content, mt)
 	}
 }

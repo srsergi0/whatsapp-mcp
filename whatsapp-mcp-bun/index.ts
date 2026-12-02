@@ -104,7 +104,7 @@ function createMcpServer() {
   };
 
   const groupDescriptions: Record<string, string> = {
-    message_action: 'Send/edit/forward messages & media. Common: send_message_ex(recipient,message), send_file(recipient,media_path,message?), reply_with_quote(quoted_message_id,message,chat_jid?), send_reaction(chat_jid,message_id,reaction,sender?), download_media(chat_jid,message_id?,message_ids?,filename?,media_type?,limit?,after?,save_to?) [batch/latest media; media_type supports "image,pdf"|"media"; save_to="downloads"|path]. action=help for all.',
+    message_action: 'Send/edit/forward messages & media. Common: send_message_ex(recipient,message), send_file(recipient,media_path,message?), send_sticker(chat_jid,media_path,audio_path?), reply_with_quote(quoted_message_id,message,chat_jid?), send_reaction(chat_jid,message_id,reaction,sender?), download_media(chat_jid,message_id?,message_ids?,filename?,media_type?,limit?,after?,save_to?) [batch/latest media; media_type supports "image,pdf"|"sticker"|"media"; save_to="downloads"|path]. action=help for all.',
     chat_action: 'Organize chats & read state. Common: mark_messages_read(chat_jid,message_ids,sender?), mark_as_unread(chat_jid), archive_chat(chat_jid,archive?), pin_chat(chat_jid,pin?), mute_chat(chat_jid,mute?,duration_hours?). action=help for all.',
     poll: 'Polls: send_poll(chat_jid,question,options,selectable_count?), get_poll_results(poll_id,view?), vote_in_poll(chat_jid,message_id,poll_creator_jid,options).',
     account_action: 'Contacts/account/privacy. Common: is_on_whatsapp(phones), get_user_info(jid), get_profile_picture(jid), get_recent_events(limit?,type?,chat_jid?). action=help for all.',
