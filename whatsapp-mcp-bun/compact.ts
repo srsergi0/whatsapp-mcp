@@ -53,7 +53,7 @@ function bodyOf(m: any, max: number): string {
     case 'image': case 'video': return `[${m.type}${x.gif ? ' gif' : ''} ${kb(med.size)}${med.seconds ? ` ${med.seconds}s` : ''}]${cap ? ' ' + clip(cap, max) : ''}`.replace(/ \]/, ']');
     case 'voice': case 'audio': return `[${m.type}${med.seconds ? ` ${med.seconds}s` : ''}]`;
     case 'document': return `[doc ${med.name ?? ''} ${kb(med.size)}]${cap ? ' ' + clip(cap, max) : ''}`.replace(/ \]/, ']');
-    case 'sticker': return '[sticker]';
+    case 'sticker': return cap ? (cap.startsWith('[') ? clip(cap, max) : `[sticker] ${clip(cap, max)}`) : '[sticker]';
     case 'location': return `[location ${x.latitude},${x.longitude}${x.name ? ' ' + x.name : ''}${x.address ? ' ' + x.address : ''}]`;
     case 'live_location': return `[live location ${x.latitude},${x.longitude}]`;
     case 'contact': case 'contacts': return `[contact ${(x.contacts ?? []).map((c: any) => `${c.name} ${(c.phones ?? []).join('/')}`).join('; ')}]`;

@@ -4,7 +4,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { clearDirectoryCache, resolveTargetRefAsync, rewriteMentionTags } from './directory';
-import { buildMediaSqlFilter, findLatestMediaMessage, findMediaMessages, normalizeMediaFilters, saveDownloadedMedia } from './history';
+import { buildMediaSqlFilter, findLatestMediaMessage, findMediaMessages, loadMessageEnrichments, normalizeMediaFilters, saveDownloadedMedia } from './history';
+import { readContacts } from './contacts';
 
 const tempDirs: string[] = [];
 
@@ -242,5 +243,45 @@ describe('rewriteMentionTags', () => {
     expect(out).toBe('Hola @51955141614, revisa el PDF con @51911111111!');
     // Ghost mentions (no @Name in text) stay untouched
     expect(rewriteMentionTags('Reunión en 5 min', [{ raw: 'Tceos', jid: '51955141614@s.whatsapp.net' }])).toBe('Reunión en 5 min');
+  });
+});
+
+describe('loadMessageEnrichments', () => {
+  test('aggregates reactions into compact pills and resolves quoted parent text', () => {
+    const { dir, msgDb, waDb } = makeTempStore();
+    try {
+      waDb.query('INSERT INTO whatsmeow_contacts VALUES (?, ?, ?, ?, ?, ?)').run(
+        'me@s.whatsapp.net', '51955141614@s.whatsapp.net', 'Tceos', 'Tceos Labs', '', '',
+      );
+      msgDb.exec(`
+        CREATE TABLE reactions (message_id TEXT, chat_jid TEXT, sender TEXT, emoji TEXT, timestamp TIMESTAMP, PRIMARY KEY (message_id, chat_jid, sender));
+        CREATE TABLE message_quotes (message_id TEXT, chat_jid TEXT, quoted_id TEXT, quoted_sender TEXT, quoted_text TEXT, PRIMARY KEY (message_id, chat_jid));
+      `);
+      msgDb.query('INSERT INTO chats VALUES (?, ?, ?)').run('120363430596318285@g.us', 'TCEOS', '2026-12-02 12:00:00-05:00');
+      msgDb.query('INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me) VALUES (?, ?, ?, ?, ?, ?)').run(
+        'MSGPARENT001', '120363430596318285@g.us', '51955141614@s.whatsapp.net', 'Reunión hoy 5pm', '2026-12-02 12:00:00-05:00', 0,
+      );
+      msgDb.query('INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me) VALUES (?, ?, ?, ?, ?, ?)').run(
+        'MSGREPLY0002', '120363430596318285@g.us', 'me@s.whatsapp.net', 'Confirmo!', '2026-12-02 12:01:00-05:00', 1,
+      );
+      msgDb.query('INSERT INTO reactions VALUES (?, ?, ?, ?, ?)').run('MSGPARENT001', '120363430596318285@g.us', '51955141614@s.whatsapp.net', '👍', '2026-12-02 12:00:10-05:00');
+      msgDb.query('INSERT INTO reactions VALUES (?, ?, ?, ?, ?)').run('MSGPARENT001', '120363430596318285@g.us', '51911111111@s.whatsapp.net', '👍', '2026-12-02 12:00:20-05:00');
+      msgDb.query('INSERT INTO reactions VALUES (?, ?, ?, ?, ?)').run('MSGPARENT001', '120363430596318285@g.us', '51922222222@s.whatsapp.net', '❤️', '2026-12-02 12:00:30-05:00');
+      msgDb.query('INSERT INTO message_quotes VALUES (?, ?, ?, ?, ?)').run('MSGREPLY0002', '120363430596318285@g.us', 'MSGPARENT001', '51955141614@s.whatsapp.net', '');
+
+      const contacts = readContacts(dir);
+      const enriched = loadMessageEnrichments(msgDb, [
+        { id: 'MSGPARENT001', chat_jid: '120363430596318285@g.us' },
+        { id: 'MSGREPLY0002', chat_jid: '120363430596318285@g.us' },
+      ], contacts);
+
+      const react = enriched.reactions.get('120363430596318285@g.us\0MSGPARENT001');
+      expect(react?.pills).toEqual(['👍×2', '❤️']);
+      const quote = enriched.quotes.get('120363430596318285@g.us\0MSGREPLY0002');
+      expect(quote).toEqual({ id: '#ARENT001', from: 'Tceos Labs', text: 'Reunión hoy 5pm' });
+    } finally {
+      msgDb.close();
+      waDb.close();
+    }
   });
 });

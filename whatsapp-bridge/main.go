@@ -106,6 +106,10 @@ func NewMessageStore() (*MessageStore, error) {
 		db.Close()
 		return nil, fmt.Errorf("failed to create tables: %v", err)
 	}
+	if err := initInteractionTables(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to create interaction tables: %v", err)
+	}
 
 	return &MessageStore{db: db}, nil
 }
@@ -192,6 +196,9 @@ func storeOutgoingMessage(client *whatsmeow.Client, messageStore *MessageStore, 
 	_ = messageStore.StoreMessage(msgID, chatStr, sender, content, ts, true, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength)
 	if afn, aurl, amk, asha, aenc, alen, asecs, ok := extractStickerAudioInfo(msg); ok {
 		_ = messageStore.StoreStickerAudio(msgID, chatStr, afn, aurl, amk, asha, aenc, alen, asecs)
+	}
+	if qID, qSender, qText, ok := extractQuoteInfo(msg); ok {
+		_ = messageStore.StoreQuote(msgID, chatStr, qID, qSender, qText)
 	}
 }
 
@@ -774,6 +781,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		if afn, aurl, amk, asha, aenc, alen, asecs, ok := extractStickerAudioInfo(msg.Message); ok {
 			_ = messageStore.StoreStickerAudio(msg.Info.ID, chatJID, afn, aurl, amk, asha, aenc, alen, asecs)
 		}
+		if qID, qSender, qText, ok := extractQuoteInfo(msg.Message); ok {
+			_ = messageStore.StoreQuote(msg.Info.ID, chatJID, qID, qSender, qText)
+		}
 		// Log message reception
 		timestamp := msg.Info.Timestamp.Format("2006-01-02 15:04:05")
 		direction := "←"
@@ -1294,6 +1304,9 @@ func main() {
 		return
 	}
 
+	// Optional HTTP/HTTPS/SOCKS5 proxy via WHATSAPP_PROXY
+	configureClientProxy(client, logger)
+
 	// Initialize message store
 	messageStore, err := NewMessageStore()
 	if err != nil {
@@ -1341,6 +1354,10 @@ func main() {
 					})
 					logEvent("poll_vote", map[string]interface{}{"poll_id": pollID, "chat_jid": v.Info.Chat.String(), "voter": v.Info.Sender.String()})
 				}
+			}
+			// Handle reactions, encrypted reactions, event RSVPs, secret updates, and community comments
+			if handleInteractionEvent(client, messageStore, v, logger) {
+				return
 			}
 			// Process regular messages
 			handleMessage(client, messageStore, v, logger)
@@ -1592,6 +1609,20 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				// Log the message content for debugging
 				logger.Infof("Message content: %v, Media Type: %v", content, mediaType)
 
+				// Capture historical reactions stored in history sync
+				if rm := msg.Message.Message.GetReactionMessage(); rm != nil {
+					ts := time.Unix(int64(msg.Message.GetMessageTimestamp()), 0)
+					rSender := ""
+					if parsed, parseErr := client.ParseWebMessage(jid, msg.Message); parseErr == nil {
+						rSender = parsed.Info.Sender.ToNonAD().String()
+					}
+					if rSender == "" && msg.Message.GetKey().GetFromMe() && client.Store.ID != nil {
+						rSender = client.Store.ID.ToNonAD().String()
+					}
+					_ = messageStore.StoreReaction(rm.GetKey().GetID(), chatJID, rSender, rm.GetText(), ts)
+					continue
+				}
+
 				// Skip messages with no content and no media
 				if content == "" && mediaType == "" {
 					continue
@@ -1638,6 +1669,9 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				} else {
 					if afn, aurl, amk, asha, aenc, alen, asecs, ok := extractStickerAudioInfo(msg.Message.Message); ok {
 						_ = messageStore.StoreStickerAudio(msgID, chatJID, afn, aurl, amk, asha, aenc, alen, asecs)
+					}
+					if qID, qSender, qText, ok := extractQuoteInfo(msg.Message.Message); ok {
+						_ = messageStore.StoreQuote(msgID, chatJID, qID, qSender, qText)
 					}
 					syncedCount++
 					// Log successful message storage

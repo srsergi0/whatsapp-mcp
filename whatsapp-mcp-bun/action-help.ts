@@ -11,6 +11,8 @@ const aliases: Record<string, string> = {
   download_media: 'descargar archivo foto documento pdf sticker ultimo descargas downloads guardar download attachment save',
   reply_with_quote: 'responder citar cita reply quote',
   send_reaction: 'reaccionar reaccion emoji',
+  get_event_responses: 'evento respuestas asistencia rsvp confirmados',
+  send_comment: 'comentar comentario comunidad anuncio reply comment',
   mark_messages_read: 'marcar leido leer',
   mark_as_unread: 'marcar no leido pendiente',
   mute_chat: 'silenciar chat grupo mute',

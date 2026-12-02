@@ -67,7 +67,7 @@ jobs:
 
   build-macos:
     name: Build (darwin/arm64 + darwin/amd64)
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -77,7 +77,7 @@ jobs:
           go-version-file: whatsapp-bridge/go.mod
           cache-dependency-path: whatsapp-bridge/go.sum
 
-      - name: Run bridge tests (amd64)
+      - name: Run bridge tests (arm64)
         working-directory: whatsapp-bridge
         env:
           CGO_ENABLED: "1"
@@ -104,8 +104,8 @@ jobs:
             ls -lh "../dist/whatsapp-mcp-bridge-darwin-${arch}.tar.gz"
           }
 
-          build_arch amd64 "clang"
-          build_arch arm64 "clang -arch arm64"
+          build_arch arm64 "clang"
+          build_arch amd64 "clang -arch x86_64"
 
       - uses: actions/upload-artifact@v4
         with:

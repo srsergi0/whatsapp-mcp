@@ -188,7 +188,7 @@ function createMcpServer() {
         sender: args.quoted_sender as string, text: args.quoted_text as string,
       }));
       const chat = typeof args.chat_jid === 'string' ? args.chat_jid : undefined;
-      for (const key of ['message_id', 'poll_id']) {
+      for (const key of ['message_id', 'poll_id', 'event_id']) {
         const value = args[key];
         if (typeof value === 'string' && value) args[key] = resolveMessageId(value, chat);
       }

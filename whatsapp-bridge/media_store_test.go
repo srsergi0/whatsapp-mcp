@@ -341,3 +341,76 @@ func TestStickerAudioStoreAndReplaceFileExt(t *testing.T) {
 		t.Fatalf("resolveMentionJIDs = (%v, %v)", jids, err)
 	}
 }
+
+func TestNormalizeProxyURL(t *testing.T) {
+	norm, red, err := normalizeProxyURL("socks5h://user:secret@proxy.corp:1080")
+	if err != nil || norm != "socks5://user:secret@proxy.corp:1080" || red != "socks5://user@proxy.corp:1080" {
+		t.Fatalf("socks5h: norm=%q red=%q err=%v", norm, red, err)
+	}
+	norm, red, err = normalizeProxyURL("https://proxy.example.com:8443")
+	if err != nil || norm != "https://proxy.example.com:8443" || red != "https://proxy.example.com:8443" {
+		t.Fatalf("https: norm=%q red=%q err=%v", norm, red, err)
+	}
+	if _, _, err := normalizeProxyURL("ftp://bad.host:21"); err == nil {
+		t.Fatalf("expected error for unsupported scheme")
+	}
+}
+
+func TestReactionsQuotesAndEventResponses(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+	if err := initInteractionTables(db); err != nil {
+		t.Fatalf("initInteractionTables: %v", err)
+	}
+	store := &MessageStore{db: db}
+
+	// Reactions: insert, update, and delete on empty emoji
+	now := time.Now()
+	_ = store.StoreReaction("M1", "g@g.us", "u1@s.whatsapp.net", "👍", now)
+	_ = store.StoreReaction("M1", "g@g.us", "u2@s.whatsapp.net", "👍", now)
+	_ = store.StoreReaction("M1", "g@g.us", "u2@s.whatsapp.net", "❤️", now)
+	_ = store.StoreReaction("M1", "g@g.us", "u1@s.whatsapp.net", "", now)
+	var cnt int
+	var emoji string
+	_ = db.QueryRow("SELECT count(*), coalesce(max(emoji),'') FROM reactions WHERE message_id='M1'").Scan(&cnt, &emoji)
+	if cnt != 1 || emoji != "❤️" {
+		t.Fatalf("reactions after update/delete: cnt=%d emoji=%q", cnt, emoji)
+	}
+
+	// Quotes extraction + storage
+	quotedMsg := &waProto.Message{
+		ExtendedTextMessage: &waProto.ExtendedTextMessage{
+			Text: proto.String("Si, confirmado"),
+			ContextInfo: &waProto.ContextInfo{
+				StanzaID:    proto.String("PARENT1"),
+				Participant: proto.String("u1@s.whatsapp.net"),
+				QuotedMessage: &waProto.Message{
+					Conversation: proto.String("Nos vemos a las 5?"),
+				},
+			},
+		},
+	}
+	qID, qSender, qText, ok := extractQuoteInfo(quotedMsg)
+	if !ok || qID != "PARENT1" || qSender != "u1@s.whatsapp.net" || qText != "Nos vemos a las 5?" {
+		t.Fatalf("extractQuoteInfo = (%q, %q, %q, %v)", qID, qSender, qText, ok)
+	}
+	if err := store.StoreQuote("REPLY1", "g@g.us", qID, qSender, qText); err != nil {
+		t.Fatalf("StoreQuote: %v", err)
+	}
+
+	// Event responses aggregation
+	_ = store.StoreEventResponse("EV1", "g@g.us", "u1@s.whatsapp.net", "GOING", 2, now)
+	_ = store.StoreEventResponse("EV1", "g@g.us", "u2@s.whatsapp.net", "MAYBE", 0, now)
+	_ = store.StoreEventResponse("EV1", "g@g.us", "u3@s.whatsapp.net", "NOT_GOING", 0, now)
+	res, err := store.GetEventResponses("EV1", "g@g.us")
+	if err != nil {
+		t.Fatalf("GetEventResponses: %v", err)
+	}
+	counts := res["counts"].(map[string]int)
+	if counts["GOING"] != 1 || counts["MAYBE"] != 1 || counts["NOT_GOING"] != 1 || res["total_extra_guests"].(int) != 2 {
+		t.Fatalf("unexpected event response summary: %+v", res)
+	}
+}

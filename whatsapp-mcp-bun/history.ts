@@ -442,6 +442,76 @@ function searchExcerpt(text: string | null, query: string | undefined, max: numb
 
 type Cursor = { row_key: number; sort_time: number | null };
 
+export type MessageEnrichment = {
+  reactions: Map<string, { pills: string[]; details: Array<{ sender: string; sender_name: string | null; emoji: string }> }>;
+  quotes: Map<string, { id: string; from: string; text?: string }>;
+};
+
+export function loadMessageEnrichments(db: Database, rows: Array<{ id: string; chat_jid: string }>, contacts: Contacts): MessageEnrichment {
+  const reactions: MessageEnrichment['reactions'] = new Map();
+  const quotes: MessageEnrichment['quotes'] = new Map();
+  if (!rows.length) return { reactions, quotes };
+
+  const tables = new Set(
+    db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('reactions', 'message_quotes')")
+      .all().map(t => t.name),
+  );
+  const ids = [...new Set(rows.map(r => r.id))];
+  const placeholders = ids.map(() => '?').join(',');
+
+  if (tables.has('reactions')) {
+    const raw = db.query<{ message_id: string; chat_jid: string; sender: string; emoji: string }, string[]>(
+      `SELECT message_id, chat_jid, sender, emoji FROM reactions WHERE message_id IN (${placeholders}) ORDER BY timestamp ASC`,
+    ).all(...ids);
+    const byKey = new Map<string, Array<{ sender: string; sender_name: string | null; emoji: string }>>();
+    for (const r of raw) {
+      if (!r.emoji) continue;
+      const k = `${r.chat_jid}\0${r.message_id}`;
+      const list = byKey.get(k) ?? [];
+      list.push({ sender: r.sender, sender_name: contacts.name(r.sender) ?? null, emoji: r.emoji });
+      byKey.set(k, list);
+    }
+    for (const [k, details] of byKey) {
+      const counts = new Map<string, number>();
+      for (const d of details) counts.set(d.emoji, (counts.get(d.emoji) ?? 0) + 1);
+      const pills = [...counts.entries()].map(([emoji, count]) => (count > 1 ? `${emoji}×${count}` : emoji));
+      reactions.set(k, { pills, details });
+    }
+  }
+
+  if (tables.has('message_quotes')) {
+    const raw = db.query<{
+      message_id: string;
+      chat_jid: string;
+      quoted_id: string;
+      quoted_sender: string | null;
+      quoted_text: string | null;
+      parent_content: string | null;
+      parent_media: string | null;
+      parent_file: string | null;
+      parent_sender: string | null;
+    }, string[]>(`
+      SELECT q.message_id, q.chat_jid, q.quoted_id, q.quoted_sender, q.quoted_text,
+             p.content AS parent_content, p.media_type AS parent_media, p.filename AS parent_file, p.sender AS parent_sender
+      FROM message_quotes q
+      LEFT JOIN messages p ON p.id = q.quoted_id AND p.chat_jid = q.chat_jid
+      WHERE q.message_id IN (${placeholders})
+    `).all(...ids);
+    for (const q of raw) {
+      const k = `${q.chat_jid}\0${q.message_id}`;
+      const authorRaw = knownSender(q.quoted_sender || q.parent_sender, q.chat_jid);
+      const from = contacts.name(authorRaw) ?? (authorRaw || '?');
+      const fallbackMedia = q.parent_media
+        ? (q.parent_media === 'document' && q.parent_file ? `[doc ${q.parent_file}]` : `[${q.parent_media}]`)
+        : undefined;
+      const text = (q.quoted_text?.trim() || q.parent_content?.trim() || fallbackMedia) ?? undefined;
+      quotes.set(k, { id: shortId(q.quoted_id), from, text });
+    }
+  }
+
+  return { reactions, quotes };
+}
+
 export function createHistoryTools(seen: ReadState) {
   const cursors = new Map<string, Cursor>();
   return {
@@ -455,7 +525,7 @@ export function createHistoryTools(seen: ReadState) {
         const contacts = readContacts();
         const [afterTime, beforeTime] = [calendarBoundary(after), calendarBoundary(before, true)];
         if (afterTime && beforeTime && afterTime >= beforeTime) throw new Error('Rango de fechas vacío.');
-        const { jid, rows, incremental, tracksCursor } = read(db => db.transaction(() => {
+        const { jid, rows, incremental, tracksCursor, enrichments } = read(db => db.transaction(() => {
           const jid = chat_jid ? resolveChat(db, chat_jid, contacts) : null;
           db.function('fold_text', { deterministic: true }, fold);
           db.function('sender_matches', { deterministic: true }, (stored: string | null, chat: string, mine: number, filter: string) => {
@@ -506,16 +576,24 @@ export function createHistoryTools(seen: ReadState) {
             if (newest?.sort_time != null) cursors.set(jid, newest);
             if (!incremental || rows.length <= limit) seen.set(jid, newestIncoming(db, jid));
           }
-          return { jid, rows, incremental, tracksCursor };
+          const enrichments = loadMessageEnrichments(db, rows.slice(0, limit), contacts);
+          return { jid, rows, incremental, tracksCursor, enrichments };
         })());
         const moreUnseen = rows.length > limit && incremental && unseen_only && tracksCursor;
         const next = rows.length > limit && !moreUnseen ? offset + limit : undefined;
-        const messages = rows.slice(0, limit).map(({ row_key, sort_time, ...row }) => ({
-          ...row,
-          short_id: shortId(row.id),
-          chat_name: contacts.name(row.chat_jid) ?? row.chat_name,
-          sender_name: contacts.name(knownSender(row.sender, row.chat_jid)) ?? null,
-        }));
+        const messages = rows.slice(0, limit).map(({ row_key, sort_time, ...row }) => {
+          const key = `${row.chat_jid}\0${row.id}`;
+          const react = enrichments.reactions.get(key);
+          const quote = enrichments.quotes.get(key);
+          return {
+            ...row,
+            short_id: shortId(row.id),
+            chat_name: contacts.name(row.chat_jid) ?? row.chat_name,
+            sender_name: contacts.name(knownSender(row.sender, row.chat_jid)) ?? null,
+            ...(quote ? { quoted: quote } : {}),
+            ...(react ? { reactions: react.details } : {}),
+          };
+        });
         if (format === 'json') return { messages, next_offset: next, more_unseen: moreUnseen || undefined };
         const groups = new Map<string, string[]>();
         for (const row of incremental ? messages : messages.reverse()) {
@@ -525,10 +603,17 @@ export function createHistoryTools(seen: ReadState) {
             groups.set(row.chat_jid, group);
           }
           const ts = timestamp(row.timestamp);
+          const key = `${row.chat_jid}\0${row.id}`;
+          const excerpt = searchExcerpt(row.content, query, max_chars);
           group.push(renderMessage({
             id: row.id, sender: knownSender(row.sender, row.chat_jid) || undefined,
             sender_name: row.sender_name, from_me: !!row.is_from_me, ts,
-            type: row.media_type || 'text', text: searchExcerpt(row.content, query, max_chars), media: { name: row.filename },
+            type: row.media_type || 'text',
+            text: excerpt,
+            caption: row.media_type ? excerpt : undefined,
+            media: { name: row.filename },
+            quoted: enrichments.quotes.get(key),
+            reactions: enrichments.reactions.get(key)?.pills,
           }, { ids: true, maxChars: max_chars }, Number.isFinite(ts) ? localShort : () => row.timestamp));
         }
         const transcript = [...groups.values()].flat().join('\n');

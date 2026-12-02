@@ -191,6 +191,9 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 				data["own_number"] = client.Store.ID.User
 			}
 			data["push_name"] = client.Store.PushName
+			if activeProxyDisplay != "" {
+				data["proxy"] = activeProxyDisplay
+			}
 			if !client.IsLoggedIn() {
 				data["needs_pairing"] = true
 				for k, v := range pairMgr.snapshot() {
@@ -304,11 +307,16 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 			if s := pStr(p, "sender"); s != "" {
 				sender, _ = parseJID(s)
 			}
-			msg := client.BuildReaction(chat, sender, types.MessageID(pStr(p, "message_id")), pStr(p, "reaction"))
+			targetID := pStr(p, "message_id")
+			emoji := pStr(p, "reaction")
+			msg := client.BuildReaction(chat, sender, types.MessageID(targetID), emoji)
 			resp, err := client.SendMessage(ctx, chat, msg)
 			if err != nil {
 				fail(err)
 				return
+			}
+			if client.Store.ID != nil {
+				_ = messageStore.StoreReaction(targetID, chat.ToNonAD().String(), client.Store.ID.ToNonAD().String(), emoji, resp.Timestamp)
 			}
 			writeAction(w, true, "reaction sent", nil, string(resp.ID))
 
@@ -1558,12 +1566,91 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 			if ln := pStr(p, "location_name"); ln != "" {
 				ev.Location = &waProto.LocationMessage{Name: proto.String(ln)}
 			}
-			resp, err := client.SendMessage(ctx, chat, &waProto.Message{EventMessage: ev})
+			evMsg := &waProto.Message{
+				EventMessage:       ev,
+				MessageContextInfo: &waProto.MessageContextInfo{MessageSecret: randomSecret32()},
+			}
+			resp, err := client.SendMessage(ctx, chat, evMsg)
 			if err != nil {
 				fail(err)
 				return
 			}
+			storeOutgoingMessage(client, messageStore, chat, string(resp.ID), resp.Timestamp, evMsg, extractTextContent(evMsg), "")
 			writeAction(w, true, "event sent", nil, string(resp.ID))
+
+		case "get_event_responses":
+			eventID := pStr(p, "event_id")
+			chatStr := ""
+			if c := pStr(p, "chat_jid"); c != "" {
+				if parsed, perr := parseJID(c); perr == nil {
+					chatStr = parsed.ToNonAD().String()
+				} else {
+					chatStr = c
+				}
+			}
+			res, err := messageStore.GetEventResponses(eventID, chatStr)
+			if err != nil {
+				fail(err)
+				return
+			}
+			ok("event responses", res)
+
+		case "send_comment":
+			chat, err := parseJID(pStr(p, "chat_jid"))
+			if err != nil {
+				fail(err)
+				return
+			}
+			targetID := pStr(p, "message_id")
+			text := pStr(p, "message")
+			var rootSender types.JID
+			fromMe := pBool(p, "from_me")
+			if s := pStr(p, "sender_jid"); s != "" {
+				rootSender, err = parseJID(s)
+				if err != nil {
+					fail(err)
+					return
+				}
+			} else {
+				// Look up original author and is_from_me from messages.db when omitted
+				var storedSender string
+				var storedFromMe bool
+				if qerr := messageStore.db.QueryRow(
+					"SELECT coalesce(sender,''), coalesce(is_from_me,0) FROM messages WHERE id = ? AND chat_jid = ?",
+					targetID, chat.ToNonAD().String(),
+				).Scan(&storedSender, &storedFromMe); qerr == nil {
+					fromMe = storedFromMe
+					if storedSender != "" {
+						rootSender, _ = parseJID(storedSender)
+					}
+				}
+			}
+			if rootSender.IsEmpty() && fromMe && client.Store.ID != nil {
+				rootSender = client.Store.ID.ToNonAD()
+			}
+			rootInfo := &types.MessageInfo{
+				MessageSource: types.MessageSource{
+					Chat:     chat,
+					Sender:   rootSender,
+					IsFromMe: fromMe,
+					IsGroup:  chat.Server == types.GroupServer,
+				},
+				ID: types.MessageID(targetID),
+			}
+			innerComment := &waProto.Message{Conversation: proto.String(text)}
+			encMsg, err := client.EncryptComment(ctx, rootInfo, innerComment)
+			if err != nil {
+				fail(err)
+				return
+			}
+			resp, err := client.SendMessage(ctx, chat, encMsg)
+			if err != nil {
+				fail(err)
+				return
+			}
+			storeOutgoingMessage(client, messageStore, chat, string(resp.ID), resp.Timestamp, innerComment, text, "")
+			_ = messageStore.StoreQuote(string(resp.ID), chat.ToNonAD().String(), targetID, rootSender.ToNonAD().String(), "")
+			writeAction(w, true, "comment sent", nil, string(resp.ID))
 
 		case "send_sticker":
 			chat, err := parseJID(pStr(p, "chat_jid"))
