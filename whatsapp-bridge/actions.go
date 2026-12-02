@@ -261,11 +261,14 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 				fail(err)
 				return
 			}
-			resp, err := client.SendMessage(ctx, jid, &waProto.Message{Conversation: proto.String(pStr(p, "message"))})
+			text := pStr(p, "message")
+			sentMsg := &waProto.Message{Conversation: proto.String(text)}
+			resp, err := client.SendMessage(ctx, jid, sentMsg)
 			if err != nil {
 				fail(err)
 				return
 			}
+			storeOutgoingMessage(client, messageStore, jid, string(resp.ID), resp.Timestamp, sentMsg, text, "")
 			writeAction(w, true, "sent", map[string]interface{}{"timestamp": resp.Timestamp}, string(resp.ID))
 
 		case "send_reaction":
@@ -419,6 +422,7 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 				fail(err)
 				return
 			}
+			storeOutgoingMessage(client, messageStore, chat, string(resp.ID), resp.Timestamp, msg, pStr(p, "message"), "")
 			writeAction(w, true, "reply sent", nil, string(resp.ID))
 
 		case "forward_message":
@@ -586,6 +590,9 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 				fail(err)
 				return
 			}
+			if messageStore != nil {
+				_ = messageStore.StoreChat(gi.JID.String(), gi.Name, time.Now())
+			}
 			ok("group created", groupInfoData(gi))
 
 		case "get_sub_groups":
@@ -748,9 +755,13 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 				fail(err)
 				return
 			}
-			if err := client.SetGroupName(ctx, jid, pStr(p, "name")); err != nil {
+			newName := pStr(p, "name")
+			if err := client.SetGroupName(ctx, jid, newName); err != nil {
 				fail(err)
 				return
+			}
+			if messageStore != nil {
+				_ = messageStore.StoreChat(jid.String(), newName, time.Now())
 			}
 			ok("group name set", nil)
 

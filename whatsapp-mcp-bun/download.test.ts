@@ -1,0 +1,208 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { clearDirectoryCache, resolveTargetRefAsync } from './directory';
+import { buildMediaSqlFilter, findLatestMediaMessage, findMediaMessages, normalizeMediaFilters, saveDownloadedMedia } from './history';
+
+const tempDirs: string[] = [];
+
+function makeTempStore() {
+  const dir = mkdtempSync(join(tmpdir(), 'wa-dl-test-'));
+  tempDirs.push(dir);
+
+  const msgDb = new Database(join(dir, 'messages.db'));
+  msgDb.exec(`
+    CREATE TABLE chats (
+      jid TEXT PRIMARY KEY,
+      name TEXT,
+      last_message_time TIMESTAMP
+    );
+    CREATE TABLE messages (
+      id TEXT,
+      chat_jid TEXT,
+      sender TEXT,
+      content TEXT,
+      timestamp TIMESTAMP,
+      is_from_me BOOLEAN,
+      media_type TEXT,
+      filename TEXT,
+      url TEXT,
+      media_key BLOB,
+      file_sha256 BLOB,
+      file_enc_sha256 BLOB,
+      file_length INTEGER,
+      PRIMARY KEY (id, chat_jid)
+    );
+  `);
+
+  const waDb = new Database(join(dir, 'whatsapp.db'));
+  waDb.exec(`
+    CREATE TABLE whatsmeow_contacts (
+      our_jid TEXT,
+      their_jid TEXT,
+      first_name TEXT,
+      full_name TEXT,
+      push_name TEXT,
+      business_name TEXT
+    );
+    CREATE TABLE whatsmeow_lid_map (
+      lid TEXT,
+      pn TEXT
+    );
+  `);
+
+  return { dir, msgDb, waDb };
+}
+
+afterEach(() => {
+  clearDirectoryCache();
+  while (tempDirs.length) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('normalizeMediaFilters', () => {
+  test('maps file extensions passed as media_type to filename filters', () => {
+    expect(normalizeMediaFilters('pdf')).toEqual({ mediaType: undefined, filenameFilters: ['.pdf'] });
+    expect(normalizeMediaFilters('.docx')).toEqual({ mediaType: undefined, filenameFilters: ['.docx'] });
+    expect(normalizeMediaFilters('documento', '.pdf')).toEqual({ mediaType: 'document', filenameFilters: ['.pdf'] });
+    expect(normalizeMediaFilters('foto')).toEqual({ mediaType: 'image', filenameFilters: [] });
+  });
+});
+
+describe('findLatestMediaMessage', () => {
+  test('finds the newest PDF in a group by name or JID without needing message_id', () => {
+    const { dir, msgDb, waDb } = makeTempStore();
+    try {
+      const groupJid = '120363430596318285@g.us';
+      msgDb.query('INSERT INTO chats VALUES (?, ?, ?)').run(groupJid, 'TCEOS', '2026-12-02 10:30:00-05:00');
+      const insertMsg = msgDb.query(
+        'INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      );
+      insertMsg.run('OLD_PDF', groupJid, '51955141614@s.whatsapp.net', '', '2026-12-01 09:00:00-05:00', 0, 'document', 'viejo.pdf');
+      insertMsg.run('NEW_PDF', groupJid, '51999999999@s.whatsapp.net', 'Adjunto', '2026-12-02 10:25:00-05:00', 1, 'document', 'certificate.pdf');
+      insertMsg.run('NEW_IMG', groupJid, '51955141614@s.whatsapp.net', '', '2026-12-02 10:30:00-05:00', 0, 'image', 'foto.jpg');
+      insertMsg.run('TEXT_MSG', groupJid, '51955141614@s.whatsapp.net', 'Hola', '2026-12-02 10:31:00-05:00', 0, '', '');
+    } finally {
+      msgDb.close();
+      waDb.close();
+    }
+
+    expect(findLatestMediaMessage({ chat_jid: 'TCEOS', filename: '.pdf' }, dir)).toEqual({
+      id: 'NEW_PDF',
+      filename: 'certificate.pdf',
+      media_type: 'document',
+    });
+
+    // Also works if caller puts "pdf" in media_type
+    expect(findLatestMediaMessage({ chat_jid: 'TCEOS', media_type: 'pdf' }, dir)).toEqual({
+      id: 'NEW_PDF',
+      filename: 'certificate.pdf',
+      media_type: 'document',
+    });
+
+    // Without filters returns the latest attachment overall (the image)
+    expect(findLatestMediaMessage({ chat_jid: 'TCEOS' }, dir).id).toBe('NEW_IMG');
+
+    // Sender filter works with "me"
+    expect(findLatestMediaMessage({ chat_jid: 'TCEOS', sender: 'me' }, dir).id).toBe('NEW_PDF');
+
+    // Throws clear error if no match
+    expect(() => findLatestMediaMessage({ chat_jid: 'TCEOS', filename: '.xlsx' }, dir)).toThrow(/No se encontró ningún adjunto/);
+  });
+});
+
+describe('saveDownloadedMedia', () => {
+  test('copies downloaded media to downloads/descargas alias, custom dir, or explicit file path', () => {
+    const workDir = mkdtempSync(join(tmpdir(), 'wa-save-test-'));
+    tempDirs.push(workDir);
+    const fakeHome = join(workDir, 'home');
+    const sourceFile = join(workDir, 'store_cert.pdf');
+    writeFileSync(sourceFile, '%PDF-1.4 test content');
+
+    const dl1 = saveDownloadedMedia(sourceFile, 'certificate.pdf', 'downloads', fakeHome);
+    expect(dl1).toBe(join(fakeHome, 'Downloads', 'certificate.pdf'));
+    expect(readFileSync(dl1, 'utf8')).toBe('%PDF-1.4 test content');
+
+    const dl2 = saveDownloadedMedia(sourceFile, 'C:\\Users\\foo\\bar\\report:1?.pdf', 'descargas', fakeHome);
+    expect(dl2).toBe(join(fakeHome, 'Downloads', 'report_1_.pdf'));
+    expect(existsSync(dl2)).toBe(true);
+
+    const customFile = join(workDir, 'custom', 'renamed.pdf');
+    const dl3 = saveDownloadedMedia(sourceFile, 'certificate.pdf', customFile, fakeHome);
+    expect(dl3).toBe(customFile);
+    expect(readFileSync(dl3, 'utf8')).toBe('%PDF-1.4 test content');
+
+    // Batch deduplication: two album photos with the same filename must not overwrite each other
+    const used = new Set<string>();
+    const photo1 = join(workDir, 'p1.jpg');
+    const photo2 = join(workDir, 'p2.jpg');
+    writeFileSync(photo1, 'IMG1');
+    writeFileSync(photo2, 'IMG2');
+    const out1 = saveDownloadedMedia(photo1, 'image_20261202_103000.jpg', 'downloads', fakeHome, used);
+    const out2 = saveDownloadedMedia(photo2, 'image_20261202_103000.jpg', 'downloads', fakeHome, used);
+    expect(out1).toBe(join(fakeHome, 'Downloads', 'image_20261202_103000.jpg'));
+    expect(out2).toBe(join(fakeHome, 'Downloads', 'image_20261202_103000_2.jpg'));
+    expect(readFileSync(out1, 'utf8')).toBe('IMG1');
+    expect(readFileSync(out2, 'utf8')).toBe('IMG2');
+  });
+});
+
+describe('findMediaMessages (batch + multi-type + date filters)', () => {
+  test('supports comma-separated media_type like "image,pdf", "media", limit, and date ranges', () => {
+    const { dir, msgDb, waDb } = makeTempStore();
+    try {
+      const groupJid = '120363430596318285@g.us';
+      msgDb.query('INSERT INTO chats VALUES (?, ?, ?)').run(groupJid, 'TCEOS', '2026-12-02 10:35:00-05:00');
+      const insertMsg = msgDb.query(
+        'INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      );
+      insertMsg.run('OLD_IMG', groupJid, '51955141614@s.whatsapp.net', '', '2026-11-20 09:00:00-05:00', 0, 'image', 'old.jpg');
+      insertMsg.run('PDF_1', groupJid, '51955141614@s.whatsapp.net', '', '2026-12-02 10:20:00-05:00', 0, 'document', 'contrato.pdf');
+      insertMsg.run('XLS_1', groupJid, '51955141614@s.whatsapp.net', '', '2026-12-02 10:22:00-05:00', 0, 'document', 'planilla.xlsx');
+      insertMsg.run('IMG_1', groupJid, '51955141614@s.whatsapp.net', '', '2026-12-02 10:30:00-05:00', 0, 'image', 'image_20261202_103000.jpg');
+      insertMsg.run('IMG_2', groupJid, '51955141614@s.whatsapp.net', '', '2026-12-02 10:30:00-05:00', 0, 'image', 'image_20261202_103000.jpg');
+      insertMsg.run('TXT_1', groupJid, '51955141614@s.whatsapp.net', 'Hola', '2026-12-02 10:35:00-05:00', 0, '', '');
+    } finally {
+      msgDb.close();
+      waDb.close();
+    }
+
+    // "image,pdf" grabs both recent photos and the PDF, skipping xlsx and text
+    const photosAndPdf = findMediaMessages({ chat_jid: 'TCEOS', media_type: 'image,pdf', after: '2026-12-01', limit: 10 }, dir);
+    expect(photosAndPdf.map(m => m.id)).toEqual(['IMG_2', 'IMG_1', 'PDF_1']);
+
+    // "media" grabs all attachments regardless of type
+    const allRecent = findMediaMessages({ chat_jid: 'TCEOS', media_type: 'media', after: '2026-12-01', limit: 10 }, dir);
+    expect(allRecent.map(m => m.id)).toEqual(['IMG_2', 'IMG_1', 'XLS_1', 'PDF_1']);
+
+    // buildMediaSqlFilter handles comma-separated media_type cleanly
+    expect(buildMediaSqlFilter('media').clauses).toEqual(["coalesce(m.media_type, '') != ''"]);
+    expect(buildMediaSqlFilter('image,pdf').values).toEqual(['image', '.pdf']);
+  });
+});
+
+describe('resolveTargetRefAsync', () => {
+  test('prefers exact remote group "TCEOS" over partial local contact "Tceos Labs" when cache is cold', async () => {
+    const { dir, msgDb, waDb } = makeTempStore();
+    try {
+      waDb.query('INSERT INTO whatsmeow_contacts VALUES (?, ?, ?, ?, ?, ?)').run(
+        'me@s.whatsapp.net', '51955141614@s.whatsapp.net', 'Tceos', 'Tceos Labs', '', '',
+      );
+    } finally {
+      msgDb.close();
+      waDb.close();
+    }
+
+    const resolved = await resolveTargetRefAsync('TCEOS', 'any', {
+      storeDir: dir,
+      fetchJoinedGroups: async () => [
+        { jid: '120363430596318285@g.us', name: 'TCEOS' },
+      ],
+    });
+
+    expect(resolved).toBe('120363430596318285@g.us');
+  });
+});

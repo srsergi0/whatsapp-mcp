@@ -1,6 +1,7 @@
 import { Database } from 'bun:sqlite';
-import { join } from 'node:path';
-import { existsSync, mkdirSync } from 'node:fs';
+import { basename, dirname, extname, join, resolve } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { z } from 'zod';
 import { storeDir } from './bridge';
 import { localShort, renderMessage, shortId } from './compact';
@@ -78,7 +79,7 @@ const messageQuery = z.object({
   before: dateBoundary.describe('Date inclusive; timestamp exclusive.').optional(),
   after_message_id: z.string().min(1).describe('Full or #short ID; requires a chat.').optional(),
   unseen_only: z.boolean().default(false).describe('Read newer messages since this client last read the chat.'),
-  media_type: z.string().trim().min(1).describe('Media type or text.').optional(),
+  media_type: z.string().trim().min(1).describe('image, video, audio, document, text, media (any attachment), or comma-separated (e.g. image,pdf).').optional(),
   filename: z.string().trim().min(1).optional(),
   limit: z.number().int().min(1).max(100).default(20),
   offset: z.number().int().min(0).default(0),
@@ -137,6 +138,258 @@ function knownSender(sender: string | null, chat: string): string {
   if (!sender) return '';
   if (chat.endsWith('@g.us') && (sender === chat || sender === chat.split('@')[0])) return '';
   return sender;
+}
+
+const MEDIA_TYPE_ALIASES: Record<string, string> = {
+  image: 'image', img: 'image', photo: 'image', photos: 'image', foto: 'image', fotos: 'image', imagen: 'image', imagenes: 'image',
+  video: 'video', videos: 'video', vid: 'video',
+  audio: 'audio', audios: 'audio', voice: 'audio', voz: 'audio', nota: 'audio',
+  document: 'document', documents: 'document', doc: 'document', documento: 'document', documentos: 'document', file: 'document', files: 'document', archivo: 'document', archivos: 'document',
+  text: 'text', texto: 'text',
+};
+
+const ANY_MEDIA_ALIASES = new Set(['media', 'any', 'all', 'attachment', 'attachments', 'adjunto', 'adjuntos', 'multimedia']);
+
+export type MediaSqlFilter = {
+  clauses: string[];
+  values: (string | number)[];
+};
+
+export function buildMediaSqlFilter(mediaType?: string, filename?: string): MediaSqlFilter {
+  const clauses: string[] = [];
+  const values: (string | number)[] = [];
+
+  const rawType = mediaType?.trim();
+  if (rawType) {
+    const parts = rawType.split(/[,|]+/).map(part => fold(part.trim())).filter(Boolean);
+    if (parts.some(part => ANY_MEDIA_ALIASES.has(part))) {
+      clauses.push("coalesce(m.media_type, '') != ''");
+    } else if (parts.length) {
+      const orClauses: string[] = [];
+      for (const part of parts) {
+        const canonical = MEDIA_TYPE_ALIASES[part];
+        if (canonical) {
+          orClauses.push("coalesce(nullif(lower(m.media_type), ''), 'text') = ?");
+          values.push(canonical);
+        } else {
+          const ext = part.replace(/^\.+/, '');
+          if (ext) {
+            const token = /^[a-z0-9]{2,6}$/.test(ext) ? `.${ext}` : ext;
+            orClauses.push('instr(fold_text(m.filename), ?) > 0');
+            values.push(token);
+          }
+        }
+      }
+      if (orClauses.length === 1) clauses.push(orClauses[0]);
+      else if (orClauses.length > 1) clauses.push(`(${orClauses.join(' OR ')})`);
+    }
+  }
+
+  const rawFile = filename?.trim();
+  if (rawFile) {
+    const fileParts = rawFile.split(/[,|]+/).map(part => fold(part.trim())).filter(Boolean);
+    if (fileParts.length === 1) {
+      clauses.push('instr(fold_text(m.filename), ?) > 0');
+      values.push(fileParts[0]);
+    } else if (fileParts.length > 1) {
+      clauses.push(`(${fileParts.map(() => 'instr(fold_text(m.filename), ?) > 0').join(' OR ')})`);
+      values.push(...fileParts);
+    }
+  }
+
+  return { clauses, values };
+}
+
+export function normalizeMediaFilters(mediaType?: string, filename?: string): { mediaType?: string; filenameFilters: string[] } {
+  const filenameFilters: string[] = [];
+  if (filename?.trim()) filenameFilters.push(fold(filename.trim()));
+
+  const rawType = mediaType?.trim();
+  if (!rawType) return { filenameFilters };
+
+  const foldedType = fold(rawType);
+  const canonical = MEDIA_TYPE_ALIASES[foldedType];
+  if (canonical) return { mediaType: canonical, filenameFilters };
+
+  const ext = foldedType.replace(/^\.+/, '');
+  if (ext) {
+    const token = /^[a-z0-9]{2,6}$/.test(ext) ? `.${ext}` : ext;
+    if (!filenameFilters.some(f => f.includes(ext))) filenameFilters.push(token);
+  }
+  return { filenameFilters };
+}
+
+export type FindMediaInput = {
+  chat_jid: string;
+  filename?: string;
+  media_type?: string;
+  sender?: string;
+  query?: string;
+  after?: string;
+  before?: string;
+  limit?: number;
+};
+
+export function findMediaMessages(
+  input: FindMediaInput,
+  dir = storeDir,
+): Array<{ id: string; filename: string; media_type: string }> {
+  const dbPath = join(dir, 'messages.db');
+  if (!existsSync(dbPath)) throw new Error('No hay historial local de mensajes.');
+  const limit = Math.min(20, Math.max(1, Math.trunc(input.limit ?? 1)));
+  if (input.after?.trim() && !isoDate.safeParse(input.after.trim()).success) {
+    throw new Error('Usa una fecha ISO para after (ej. 2026-12-01).');
+  }
+  if (input.before?.trim() && !isoDate.safeParse(input.before.trim()).success) {
+    throw new Error('Usa una fecha ISO para before (ej. 2026-12-02).');
+  }
+  const [afterTime, beforeTime] = [
+    calendarBoundary(input.after?.trim() || undefined),
+    calendarBoundary(input.before?.trim() || undefined, true),
+  ];
+  if (afterTime && beforeTime && afterTime >= beforeTime) throw new Error('Rango de fechas vacío.');
+
+  const contacts = readContacts(dir);
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    const jid = resolveChat(db, input.chat_jid, contacts);
+    db.function('fold_text', { deterministic: true }, fold);
+    db.function('sender_matches', { deterministic: true }, (stored: string | null, chat: string, mine: number, filter: string) => {
+      if (fold(filter) === 'me' || fold(filter) === 'yo') return Number(!!mine);
+      return Number(contacts.matches(knownSender(stored, chat), filter));
+    });
+
+    const filters: string[] = ['m.chat_jid = ?', "coalesce(m.media_type, '') != ''"];
+    const values: (string | number)[] = [jid];
+    const mediaSql = buildMediaSqlFilter(input.media_type, input.filename);
+    filters.push(...mediaSql.clauses);
+    values.push(...mediaSql.values);
+
+    if (input.query?.trim()) {
+      filters.push('instr(fold_text(m.content), ?) > 0');
+      values.push(fold(input.query.trim()));
+    }
+    if (input.sender?.trim()) {
+      filters.push('sender_matches(m.sender, m.chat_jid, m.is_from_me, ?) = 1');
+      values.push(resolveChatRef(input.sender.trim(), dir));
+    }
+    if (afterTime) {
+      filters.push('julianday(m.timestamp) >= julianday(?)');
+      values.push(afterTime);
+    }
+    if (beforeTime) {
+      filters.push('julianday(m.timestamp) < julianday(?)');
+      values.push(beforeTime);
+    }
+
+    const rows = db.query<{ id: string; filename: string | null; media_type: string | null }, (string | number)[]>(`
+      SELECT m.id, m.filename, m.media_type
+      FROM messages m
+      WHERE ${filters.join(' AND ')}
+      ORDER BY julianday(m.timestamp) DESC, m.rowid DESC
+      LIMIT ?
+    `).all(...values, limit);
+
+    if (!rows.length) {
+      const hint = [input.filename, input.media_type].filter(Boolean).join('/');
+      throw new Error(hint
+        ? `No se encontró ningún adjunto (${hint}) en ese chat.`
+        : 'No se encontró ningún adjunto en ese chat.');
+    }
+    return rows.map(row => ({ id: row.id, filename: row.filename ?? '', media_type: row.media_type ?? '' }));
+  } finally {
+    db.close();
+  }
+}
+
+export function findLatestMediaMessage(
+  input: Omit<FindMediaInput, 'limit'>,
+  dir = storeDir,
+): { id: string; filename: string; media_type: string } {
+  return findMediaMessages({ ...input, limit: 1 }, dir)[0];
+}
+
+function sanitizeOutputFilename(name: string): string {
+  const normalized = name.trim().replaceAll('\\', '/');
+  const base = normalized.split('/').filter(Boolean).pop() ?? '';
+  const cleaned = base.replace(/[\x00-\x1f<>:"/\\|?*]/g, '_').trim().replace(/[. ]+$/, '');
+  return cleaned && cleaned !== '.' && cleaned !== '..' ? cleaned : 'file';
+}
+
+function deduplicateFilename(dirPath: string, filename: string, usedPaths?: Set<string>): string {
+  const initial = resolve(join(dirPath, filename));
+  if (!usedPaths) return initial;
+  const key = (p: string) => p.toLowerCase();
+  if (!usedPaths.has(key(initial))) {
+    usedPaths.add(key(initial));
+    return initial;
+  }
+  const ext = extname(filename);
+  const stem = ext ? filename.slice(0, -ext.length) : filename;
+  for (let i = 2; i < 10_000; i++) {
+    const candidate = resolve(join(dirPath, `${stem}_${i}${ext}`));
+    if (!usedPaths.has(key(candidate))) {
+      usedPaths.add(key(candidate));
+      return candidate;
+    }
+  }
+  return initial;
+}
+
+const SAVE_DIR_ALIASES: Record<string, string> = {
+  downloads: 'Downloads',
+  download: 'Downloads',
+  descargas: 'Downloads',
+  descarga: 'Downloads',
+  desktop: 'Desktop',
+  escritorio: 'Desktop',
+  documents: 'Documents',
+  documentos: 'Documents',
+};
+
+export function saveDownloadedMedia(
+  sourcePath: string,
+  filename: string,
+  saveTo: string,
+  homeDir = homedir(),
+  usedPaths?: Set<string>,
+): string {
+  const raw = saveTo.trim();
+  if (!raw) return sourcePath;
+
+  const aliasFolder = SAVE_DIR_ALIASES[fold(raw)];
+  let target: string;
+  let forceDir = false;
+  if (aliasFolder) {
+    target = join(homeDir, aliasFolder);
+    forceDir = true;
+  } else if (raw === '~') {
+    target = homeDir;
+    forceDir = true;
+  } else if (raw.startsWith('~/') || raw.startsWith('~\\')) {
+    target = join(homeDir, raw.slice(2));
+  } else {
+    target = raw;
+  }
+
+  const trailingSep = raw.endsWith('/') || raw.endsWith('\\');
+  const existsAsDir = existsSync(target) && statSync(target).isDirectory();
+  const isDir = forceDir || trailingSep || existsAsDir || extname(basename(target)) === '';
+
+  let destPath: string;
+  if (isDir) {
+    mkdirSync(target, { recursive: true });
+    const safeName = sanitizeOutputFilename(filename || basename(sourcePath));
+    destPath = deduplicateFilename(target, safeName, usedPaths);
+  } else {
+    mkdirSync(dirname(target), { recursive: true });
+    destPath = usedPaths ? deduplicateFilename(dirname(target), basename(target), usedPaths) : target;
+  }
+
+  const absSource = resolve(sourcePath);
+  const absDest = resolve(destPath);
+  if (absSource !== absDest) copyFileSync(absSource, absDest);
+  return absDest;
 }
 
 export function quoteFromHistory(input: { chat: string; id: string; sender: string; text: string }) {
@@ -223,13 +476,14 @@ export function createHistoryTools(seen: ReadState) {
             filters.push(sql);
             values.push(value);
           };
+          const mediaSql = buildMediaSqlFilter(media_type, filename);
           filterBy('m.chat_jid = ?', jid);
           filterBy('instr(fold_text(m.content), ?) > 0', query && fold(query));
           filterBy('sender_matches(m.sender, m.chat_jid, m.is_from_me, ?) = 1', sender ? resolveChatRef(sender) : undefined);
           filterBy('julianday(m.timestamp) >= julianday(?)', afterTime);
           filterBy('julianday(m.timestamp) < julianday(?)', beforeTime);
-          filterBy("coalesce(nullif(m.media_type, ''), 'text') = ?", media_type?.toLowerCase());
-          filterBy('instr(fold_text(m.filename), ?) > 0', filename && fold(filename));
+          filters.push(...mediaSql.clauses);
+          values.push(...mediaSql.values);
           const unfiltered = !!jid && filters.length === 1;
           if (anchor?.sort_time != null) {
             filters.push('(julianday(m.timestamp), m.rowid) > (?, ?)');

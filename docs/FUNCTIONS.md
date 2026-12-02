@@ -51,6 +51,17 @@ chats con el mismo nombre, usa el JID que corresponda.
   `action: "reply_with_quote"` y `params: {"quoted_message_id":"#ID","message":"Mi respuesta"}`.
   Si el ID coincide en varios chats, añade `chat_jid`. La cita se arma
   con el texto y el remitente guardados.
+- Para descargar uno o varios archivos de un chat (por ejemplo, el último PDF
+  o las últimas fotos + un PDF) en 1–2 pasos, llama a `message_action` con
+  `action: "download_media"`, pasando `chat_jid` (nombre, `#g...`, teléfono o JID)
+  y cualquiera de estas formas:
+  - **Directo sin IDs:** omite `message_id` y usa filtros como `filename` (`".pdf"`),
+    `media_type` (`"image"`, `"image,pdf"`, `"media"`), `after`/`before` (fechas ISO)
+    y `limit` (hasta 20).
+  - **Por lote con IDs:** inspecciona primero con `get_messages(chat_jid="...", media_type="media")`
+    y pasa `message_ids: ["#ID1", "#ID2", ...]` en una sola llamada.
+  - `save_to` acepta `"downloads"`, `"descargas"`, `"desktop"`, `"documents"` o cualquier
+    carpeta/ruta local, evitando sobrescrituras cuando varios adjuntos comparten nombre.
 - `group` devuelve los datos principales. En `get_group_info`, usa
   `params.view` con `admins`, `members` o `settings` según lo que necesites.
   En `get_joined_groups` (y en `search_groups`), los resultados se ordenan

@@ -29,6 +29,7 @@ type MatchInfo = {
   matched: boolean;
   tier: number;
   exact: boolean;
+  primaryExact?: boolean;
 };
 
 export type SearchGroupsInput = {
@@ -300,8 +301,9 @@ function matchCandidate(query: string | undefined, names: string[], ids: string[
   const terms = foldedQuery.split(/\s+/).filter(Boolean);
   if (!terms.length) return { matched: true, tier: 0, exact: false };
 
-  const exact = foldedNames.some(name => name === foldedQuery);
-  if (exact) return { matched: true, tier: 0, exact: true };
+  const primaryExact = foldedNames.length > 0 && foldedNames[0] === foldedQuery;
+  const exact = primaryExact || foldedNames.some(name => name === foldedQuery);
+  if (exact) return { matched: true, tier: 0, exact: true, primaryExact };
 
   // Check if any single name has word-start matches for every term
   for (const name of foldedNames) {
@@ -615,17 +617,17 @@ export type TargetKind = 'contact' | 'group' | 'any';
  * into a WhatsApp JID or normalized phone number in a single step.
  * Refuses safely with a compact candidate list if multiple matches exist.
  */
-export function resolveTargetRef(value: string, kind: TargetKind = 'any', dir = defaultStoreDir): string {
+function resolveTargetLocal(value: string, kind: TargetKind = 'any', dir = defaultStoreDir): { jid: string; exact: boolean } {
   const trimmed = value.trim();
-  if (!trimmed) return trimmed;
-  if (trimmed.includes('@')) return trimmed;
-  if (/^#[gc][a-z0-9-]+$/i.test(trimmed)) return resolveChatRef(trimmed, dir);
+  if (!trimmed) return { jid: trimmed, exact: true };
+  if (trimmed.includes('@')) return { jid: trimmed, exact: true };
+  if (/^#[gc][a-z0-9-]+$/i.test(trimmed)) return { jid: resolveChatRef(trimmed, dir), exact: true };
   if (/^[+\d\s\-()]+$/.test(trimmed)) {
     const digits = trimmed.replace(/\D/g, '');
-    if (digits.length >= 6) return digits;
+    if (digits.length >= 6) return { jid: digits, exact: true };
   }
 
-  type Candidate = { jid: string; id: string; name: string; tier: number; exact: boolean; lastActive: number; lastReply: number; quality: number };
+  type Candidate = { jid: string; id: string; name: string; tier: number; exact: boolean; primaryExact: boolean; lastActive: number; lastReply: number; quality: number };
   const candidates: Candidate[] = [];
 
   if (kind === 'group' || kind === 'any') {
@@ -642,6 +644,7 @@ export function resolveTargetRef(value: string, kind: TargetKind = 'any', dir = 
           name: entry.name || id,
           tier: match.tier,
           exact: match.exact,
+          primaryExact: !!match.primaryExact,
           lastActive: entry.lastActive,
           lastReply: entry.lastReply,
           quality: 0,
@@ -664,6 +667,7 @@ export function resolveTargetRef(value: string, kind: TargetKind = 'any', dir = 
           name: entry.name || id,
           tier: match.tier,
           exact: match.exact,
+          primaryExact: !!match.primaryExact,
           lastActive: entry.lastActive,
           lastReply: entry.lastReply,
           quality: entry.nameQuality,
@@ -676,16 +680,20 @@ export function resolveTargetRef(value: string, kind: TargetKind = 'any', dir = 
     a.tier - b.tier
     || b.lastActive - a.lastActive
     || b.lastReply - a.lastReply
+    || Number(b.primaryExact) - Number(a.primaryExact)
     || Number(b.exact) - Number(a.exact)
     || a.quality - b.quality
     || compareText(fold(a.name), fold(b.name)),
   );
 
+  const primaryExact = candidates.filter(c => c.primaryExact);
+  if (primaryExact.length === 1) return { jid: primaryExact[0].jid, exact: true };
+
   const exact = candidates.filter(c => c.exact);
-  if (exact.length === 1) return exact[0].jid;
+  if (exact.length === 1) return { jid: exact[0].jid, exact: false };
 
   const tier0 = candidates.filter(c => c.tier === 0);
-  if (tier0.length === 1) return tier0[0].jid;
+  if (tier0.length === 1) return { jid: tier0[0].jid, exact: false };
 
   const label = kind === 'contact' ? 'contactos' : kind === 'group' ? 'grupos' : 'chats';
   const list = (tier0.length ? tier0 : candidates).slice(0, 5)
@@ -700,6 +708,45 @@ export function resolveTargetRef(value: string, kind: TargetKind = 'any', dir = 
   }
   const hint = kind === 'contact' ? 'search_contacts' : kind === 'group' ? 'search_groups' : 'search_groups o search_contacts';
   throw new Error(`No se encontró "${trimmed}". Usa ${hint}.`);
+}
+
+export function resolveTargetRef(value: string, kind: TargetKind = 'any', dir = defaultStoreDir): string {
+  return resolveTargetLocal(value, kind, dir).jid;
+}
+
+export async function resolveTargetRefAsync(
+  value: string,
+  kind: TargetKind = 'any',
+  deps: DirectoryDeps = {},
+): Promise<string> {
+  const dir = deps.storeDir ?? defaultStoreDir;
+  const now = deps.now ?? Date.now;
+  const refreshRemoteGroups = async () => {
+    const cacheWarm = joinedGroupsCache && (now() - joinedGroupsCache.fetchedAt) < JOINED_GROUPS_TTL_MS;
+    if (cacheWarm) return false;
+    const fetcher = deps.fetchJoinedGroups ?? defaultFetchJoinedGroups;
+    try {
+      const remote = await fetcher();
+      cacheJoinedGroups(remote, now());
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  try {
+    const local = resolveTargetLocal(value, kind, dir);
+    if (!local.exact && kind !== 'contact' && await refreshRemoteGroups()) {
+      return resolveTargetLocal(value, kind, dir).jid;
+    }
+    return local.jid;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const notFound = msg.startsWith('No se encontró') || msg.startsWith('ID de grupo no encontrado') || msg.startsWith('Sin coincidencia directa');
+    if (!notFound || kind === 'contact') throw err;
+    if (!await refreshRemoteGroups()) throw err;
+    return resolveTargetLocal(value, kind, dir).jid;
+  }
 }
 
 export function searchContacts(input: SearchContactsInput, deps: Pick<DirectoryDeps, 'storeDir'> = {}) {

@@ -4,8 +4,9 @@ import { z } from 'zod';
 import catalog from './actions.json';
 import pkg from './package.json';
 import { bridge } from './bridge';
-import { createDirectoryTools, resolveChatRef, resolveTargetRef, type TargetKind } from './directory';
-import { createHistoryTools, guardReply, quoteFromHistory, resolveMessageId, type ReadState } from './history';
+import { shortId } from './compact';
+import { createDirectoryTools, resolveChatRef, resolveTargetRefAsync, type TargetKind } from './directory';
+import { createHistoryTools, findMediaMessages, guardReply, quoteFromHistory, resolveMessageId, saveDownloadedMedia, type ReadState } from './history';
 import { findActions, type Action } from './action-help';
 import { actionOutput } from './action-output';
 import { startHttpServer } from './http';
@@ -96,7 +97,7 @@ function createMcpServer() {
   };
 
   const groupDescriptions: Record<string, string> = {
-    message_action: 'Send/edit/forward messages & media. Common: send_message_ex(recipient,message), send_file(recipient,media_path,message?), reply_with_quote(quoted_message_id,message,chat_jid?), send_reaction(chat_jid,message_id,reaction,sender?), download_media(chat_jid,message_id). action=help for all.',
+    message_action: 'Send/edit/forward messages & media. Common: send_message_ex(recipient,message), send_file(recipient,media_path,message?), reply_with_quote(quoted_message_id,message,chat_jid?), send_reaction(chat_jid,message_id,reaction,sender?), download_media(chat_jid,message_id?,message_ids?,filename?,media_type?,limit?,after?,save_to?) [batch/latest media; media_type supports "image,pdf"|"media"; save_to="downloads"|path]. action=help for all.',
     chat_action: 'Organize chats & read state. Common: mark_messages_read(chat_jid,message_ids,sender?), mark_as_unread(chat_jid), archive_chat(chat_jid,archive?), pin_chat(chat_jid,pin?), mute_chat(chat_jid,mute?,duration_hours?). action=help for all.',
     poll: 'Polls: send_poll(chat_jid,question,options,selectable_count?), get_poll_results(poll_id,view?), vote_in_poll(chat_jid,message_id,poll_creator_jid,options).',
     account_action: 'Contacts/account/privacy. Common: is_on_whatsapp(phones), get_user_info(jid), get_profile_picture(jid), get_recent_events(limit?,type?,chat_jid?). action=help for all.',
@@ -131,19 +132,20 @@ function createMcpServer() {
         shape[key] = Object.hasOwn(param, 'default') ? type.default(param.default) : type;
       }
       const args = z.strictObject(shape).parse(params);
-      const resolveParam = (key: string, value: string): string => {
+      const resolveParam = async (key: string, value: string): Promise<string> => {
         if (group === 'channel') return resolveChatRef(value);
+        if (key === 'sender' && /^(me|yo)$/i.test(value.trim())) return value.trim();
         if (key === 'participants' || key === 'sender' || key === 'sender_jid' || key === 'quoted_sender' || key === 'poll_creator_jid' || key === 'inviter') {
-          return resolveTargetRef(value, 'contact');
+          return resolveTargetRefAsync(value, 'contact');
         }
         if (key === 'parent_jid' || key === 'child_jid' || key === 'linked_parent_jid') {
-          return resolveTargetRef(value, 'group');
+          return resolveTargetRefAsync(value, 'group');
         }
         if (key === 'jid') {
-          return resolveTargetRef(value, 'contact');
+          return resolveTargetRefAsync(value, 'contact');
         }
         const kind: TargetKind = group === 'group' || group === 'community' ? 'group' : 'any';
-        return resolveTargetRef(value, kind);
+        return resolveTargetRefAsync(value, kind);
       };
       const jidKeys = [
         'chat_jid', 'recipient', 'target_jid', 'jid',
@@ -152,10 +154,12 @@ function createMcpServer() {
       ];
       for (const key of jidKeys) {
         const value = args[key];
-        if (typeof value === 'string' && value) args[key] = resolveParam(key, value);
+        if (typeof value === 'string' && value) args[key] = await resolveParam(key, value);
       }
       if (Array.isArray(args.participants)) {
-        args.participants = args.participants.map(value => typeof value === 'string' && value ? resolveParam('participants', value) : value);
+        args.participants = await Promise.all(
+          args.participants.map(value => typeof value === 'string' && value ? resolveParam('participants', value) : value),
+        );
       }
       if (action === 'reply_with_quote') Object.assign(args, quoteFromHistory({
         chat: args.chat_jid as string, id: args.quoted_message_id as string,
@@ -164,16 +168,70 @@ function createMcpServer() {
       const chat = typeof args.chat_jid === 'string' ? args.chat_jid : undefined;
       for (const key of ['message_id', 'poll_id']) {
         const value = args[key];
-        if (typeof value === 'string') args[key] = resolveMessageId(value, chat);
+        if (typeof value === 'string' && value) args[key] = resolveMessageId(value, chat);
       }
       if (Array.isArray(args.message_ids)) {
         args.message_ids = args.message_ids.map(value => resolveMessageId(value, chat));
       }
 
+      if (action === 'download_media') {
+        const explicitIds: string[] = [];
+        const singleId = String(args.message_id ?? '').trim();
+        if (singleId) explicitIds.push(singleId);
+        if (Array.isArray(args.message_ids)) {
+          for (const id of args.message_ids) {
+            const clean = String(id ?? '').trim();
+            if (clean && !explicitIds.includes(clean)) explicitIds.push(clean);
+          }
+        }
+        const limit = typeof args.limit === 'number' ? args.limit : 1;
+        const targetIds = explicitIds.length
+          ? explicitIds
+          : findMediaMessages({
+            chat_jid: args.chat_jid as string,
+            filename: String(args.filename ?? ''),
+            media_type: String(args.media_type ?? ''),
+            sender: String(args.sender ?? ''),
+            query: String(args.query ?? ''),
+            after: String(args.after ?? ''),
+            before: String(args.before ?? ''),
+            limit,
+          }).map(item => item.id);
+
+        const saveTo = typeof args.save_to === 'string' ? args.save_to.trim() : '';
+        if (targetIds.length === 1 && explicitIds.length <= 1 && limit <= 1) {
+          const result = await bridge('download', { chat_jid: args.chat_jid, message_id: targetIds[0] });
+          const finalPath = saveTo && result.path
+            ? saveDownloadedMedia(result.path, result.filename ?? '', saveTo)
+            : result.path;
+          return actionOutput(action, { ...result, path: finalPath }, args, detail);
+        }
+
+        const usedPaths = new Set<string>();
+        const downloaded: Array<{ id: string; file: string; path: string }> = [];
+        const failed: Array<{ id: string; error: string }> = [];
+        for (const id of targetIds) {
+          try {
+            const res = await bridge('download', { chat_jid: args.chat_jid, message_id: id });
+            const finalPath = saveTo && res.path
+              ? saveDownloadedMedia(res.path, res.filename ?? '', saveTo, undefined, usedPaths)
+              : (res.path ?? '');
+            downloaded.push({ id: shortId(id), file: res.filename ?? '', path: finalPath });
+          } catch (err) {
+            failed.push({ id: shortId(id), error: err instanceof Error ? err.message : String(err) });
+          }
+        }
+        if (!downloaded.length && failed.length) throw new Error(failed[0].error);
+        if (downloaded.length === 1 && !failed.length && targetIds.length === 1 && !detail) {
+          return { file: downloaded[0].file, path: downloaded[0].path };
+        }
+        return failed.length ? { downloaded, failed } : { downloaded };
+      }
+
       if (action === 'send_message_ex' || action === 'send_file') guardReply(seen, args.recipient as string);
       if (action === 'reply_with_quote') guardReply(seen, args.chat_jid as string);
 
-      const route = action === 'send_file' ? 'send' : action === 'download_media' ? 'download' : 'action';
+      const route = action === 'send_file' ? 'send' : 'action';
       const result = await bridge(route, route === 'action' ? { action, params: args } : args);
       return actionOutput(action, result, args, detail);
     });

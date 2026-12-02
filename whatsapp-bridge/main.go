@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -103,10 +104,78 @@ func (store *MessageStore) Close() error {
 // Store a chat in the database
 func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time) error {
 	_, err := store.db.Exec(
-		"INSERT OR REPLACE INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)",
+		`INSERT INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)
+		ON CONFLICT(jid) DO UPDATE SET
+			name = CASE
+				WHEN excluded.name != '' AND excluded.name != excluded.jid THEN excluded.name
+				ELSE coalesce(nullif(chats.name, ''), excluded.name)
+			END,
+			last_message_time = CASE
+				WHEN chats.last_message_time IS NULL OR julianday(excluded.last_message_time) >= julianday(chats.last_message_time) THEN excluded.last_message_time
+				ELSE chats.last_message_time
+			END`,
 		jid, name, lastMessageTime,
 	)
 	return err
+}
+
+func sanitizeFilename(name string) string {
+	normalized := strings.ReplaceAll(strings.TrimSpace(name), "\\", "/")
+	base := path.Base(normalized)
+	if base == "" || base == "." || base == "/" || base == ".." {
+		return "file"
+	}
+	var b strings.Builder
+	b.Grow(len(base))
+	for _, r := range base {
+		if r < 32 || strings.ContainsRune(`<>:"/\|?*`, r) {
+			b.WriteByte('_')
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	cleaned := strings.TrimRight(strings.TrimSpace(b.String()), " .")
+	if cleaned == "" || cleaned == "." || cleaned == ".." {
+		return "file"
+	}
+	return cleaned
+}
+
+func cachedMediaFilename(messageID, safeFilename string) string {
+	cleanID := sanitizeFilename(messageID)
+	if cleanID == "" || cleanID == "file" {
+		return safeFilename
+	}
+	if len(cleanID) > 8 {
+		cleanID = cleanID[len(cleanID)-8:]
+	}
+	return cleanID + "_" + safeFilename
+}
+
+func storeOutgoingMessage(client *whatsmeow.Client, messageStore *MessageStore, chatJID types.JID, msgID string, ts time.Time, msg *waProto.Message, fallbackText, overrideFilename string) {
+	if messageStore == nil || msgID == "" {
+		return
+	}
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	chatStr := chatJID.ToNonAD().String()
+	name := GetChatName(client, messageStore, chatJID, chatStr, nil, "", waLog.Noop)
+	_ = messageStore.StoreChat(chatStr, name, ts)
+
+	sender := ""
+	if client != nil && client.Store != nil && client.Store.ID != nil {
+		sender = client.Store.ID.ToNonAD().String()
+	}
+	content := extractTextContent(msg)
+	if content == "" {
+		content = fallbackText
+	}
+	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg)
+	if mediaType != "" && overrideFilename != "" {
+		filename = sanitizeFilename(overrideFilename)
+	}
+	_ = messageStore.StoreMessage(msgID, chatStr, sender, content, ts, true, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength)
 }
 
 // Store a message in the database
@@ -206,7 +275,7 @@ type SendMessageRequest struct {
 }
 
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string) (bool, string, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp", ""
 	}
@@ -404,6 +473,12 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	if err != nil {
 		return false, fmt.Sprintf("Error sending message: %v", err), ""
 	}
+
+	overrideName := ""
+	if mediaPath != "" {
+		overrideName = filepath.Base(mediaPath)
+	}
+	storeOutgoingMessage(client, messageStore, recipientJID, string(resp.ID), resp.Timestamp, msg, message, overrideName)
 
 	return true, fmt.Sprintf("Message sent to %s", recipient), string(resp.ID)
 }
@@ -627,8 +702,9 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return false, "", "", "", fmt.Errorf("failed to create chat directory: %v", err)
 	}
 
-	// Generate a local path for the file
-	localPath = fmt.Sprintf("%s/%s", chatDir, filename)
+	safeFilename := sanitizeFilename(filename)
+	// Scope cached filename by message ID suffix so album photos sent in the same second never collide.
+	localPath = filepath.Join(chatDir, cachedMediaFilename(messageID, safeFilename))
 
 	// Get absolute path
 	absPath, err := filepath.Abs(localPath)
@@ -639,7 +715,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	// Check if file already exists
 	if _, err := os.Stat(localPath); err == nil {
 		// File exists, return it
-		return true, mediaType, filename, absPath, nil
+		return true, mediaType, safeFilename, absPath, nil
 	}
 
 	// If we don't have all the media info we need, we can't download
@@ -689,7 +765,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	fmt.Printf("Successfully downloaded %s media to %s (%d bytes)\n", mediaType, absPath, len(mediaData))
-	return true, mediaType, filename, absPath, nil
+	return true, mediaType, safeFilename, absPath, nil
 }
 
 // Extract direct path from a WhatsApp media URL
@@ -743,7 +819,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		fmt.Println("Received request to send message")
 
 		// Send the message
-		success, message, msgID := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
+		success, message, msgID := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, req.MediaPath)
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
