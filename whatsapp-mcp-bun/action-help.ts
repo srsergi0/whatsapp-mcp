@@ -17,6 +17,7 @@ const aliases: Record<string, string> = {
   pin_chat: 'fijar anclar chat',
   set_disappearing_timer: 'temporizador mensajes temporales',
   get_group_info: 'informacion grupo miembros administradores settings',
+  get_joined_groups: 'buscar listar grupos unidos recientes search groups',
   get_group_requests: 'solicitudes ingreso grupo',
   get_sub_groups: 'subgrupos comunidad',
   link_group: 'vincular enlazar grupo comunidad',

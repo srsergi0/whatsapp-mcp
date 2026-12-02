@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { storeDir } from './bridge';
 import { localShort, renderMessage, shortId } from './compact';
 import { fold, readContacts } from './contacts';
+import { resolveChatRef } from './directory';
 import { readReceipts } from './receipts';
 
 const historyPath = join(storeDir, 'messages.db');
@@ -28,7 +29,8 @@ function newestIncoming(db: Database, chat: string): string | undefined {
 }
 
 function chatJid(chat: string): string {
-  return /^\+?\d+$/.test(chat) ? `${chat.replace(/^\+/, '')}@s.whatsapp.net` : chat;
+  const resolved = resolveChatRef(chat);
+  return /^\+?\d+$/.test(resolved) ? `${resolved.replace(/^\+/, '')}@s.whatsapp.net` : resolved;
 }
 
 export function guardReply(seen: ReadState, chat: string) {
@@ -113,15 +115,16 @@ function calendarBoundary(value: string | undefined, nextDay = false): string | 
 }
 
 function resolveChat(db: Database, input: string, contacts: Contacts): string {
-  if (input.includes('@')) return input;
+  const expanded = resolveChatRef(input);
+  if (expanded.includes('@')) return expanded;
   const chats = db.query<{ jid: string; name: string | null }, []>('SELECT jid, name FROM chats').all();
-  if (/^\+?\d+$/.test(input)) {
-    const jid = chatJid(input);
+  if (/^\+?\d+$/.test(expanded)) {
+    const jid = chatJid(expanded);
     return chats.find(chat => chat.jid === jid)?.jid
       ?? chats.find(chat => contacts.canonical(chat.jid) === contacts.canonical(jid))?.jid
       ?? jid;
   }
-  const key = fold(input);
+  const key = fold(expanded);
   const searchable = chats.map(chat => ({ ...chat, name: contacts.name(chat.jid) ?? chat.name }));
   const exact = searchable.filter(chat => fold(chat.name) === key);
   const matches = exact.length ? exact : searchable.filter(chat => fold(chat.name).includes(key));
@@ -222,7 +225,7 @@ export function createHistoryTools(seen: ReadState) {
           };
           filterBy('m.chat_jid = ?', jid);
           filterBy('instr(fold_text(m.content), ?) > 0', query && fold(query));
-          filterBy('sender_matches(m.sender, m.chat_jid, m.is_from_me, ?) = 1', sender);
+          filterBy('sender_matches(m.sender, m.chat_jid, m.is_from_me, ?) = 1', sender ? resolveChatRef(sender) : undefined);
           filterBy('julianday(m.timestamp) >= julianday(?)', afterTime);
           filterBy('julianday(m.timestamp) < julianday(?)', beforeTime);
           filterBy("coalesce(nullif(m.media_type, ''), 'text') = ?", media_type?.toLowerCase());
@@ -375,18 +378,19 @@ export function createHistoryTools(seen: ReadState) {
         z.object({ action: z.literal('delete'), chat_jid: z.string().min(1) }),
       ]),
       run: (input: { action: string; chat_jid: string; note?: string }) => {
+        const key = resolveChatRef(input.chat_jid);
         mkdirSync(storeDir, { recursive: true, mode: 0o700 });
         const db = new Database(agentPath);
         try {
           db.run('CREATE TABLE IF NOT EXISTS chat_memory (chat_jid TEXT PRIMARY KEY, note TEXT NOT NULL)');
           if (input.action === 'set') {
-            db.run('INSERT OR REPLACE INTO chat_memory VALUES (?, ?)', [input.chat_jid, input.note!]);
+            db.run('INSERT OR REPLACE INTO chat_memory VALUES (?, ?)', [key, input.note!]);
             return 'Nota guardada.';
           } else if (input.action === 'delete') {
-            const result = db.run('DELETE FROM chat_memory WHERE chat_jid = ?', [input.chat_jid]);
+            const result = db.run('DELETE FROM chat_memory WHERE chat_jid = ?', [key]);
             return result.changes ? 'Nota eliminada.' : 'Sin nota.';
           }
-          return db.query('SELECT note FROM chat_memory WHERE chat_jid = ?').get(input.chat_jid) ?? { note: null };
+          return db.query('SELECT note FROM chat_memory WHERE chat_jid = ?').get(key) ?? { note: null };
         } finally {
           db.close();
         }

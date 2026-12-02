@@ -65,7 +65,7 @@
   },
   "group": {
     "get_group_info": {"description": "Group summary; view=settings, admins or members adds detail.", "params": {"chat_jid": {"type": "str"}, "view": {"type": "str", "default": "summary"}}},
-    "get_joined_groups": {"description": "All groups this number is a member of.", "params": {}},
+    "get_joined_groups": {"description": "Search/list joined groups prioritized by recent activity (compact by default).", "params": {"query": {"type": "str", "default": ""}, "limit": {"type": "int", "default": 10}, "offset": {"type": "int", "default": 0}}},
     "join_group_with_invite": {"description": "Accept a direct group invite (not a public link).", "params": {"chat_jid": {"type": "str"}, "code": {"type": "str"}, "inviter": {"type": "str", "default": ""}, "expiration": {"type": "int", "default": 0}}},
     "remove_group_photo": {"description": "Remove a group's photo (admin action).", "params": {"chat_jid": {"type": "str"}}},
     "get_group_invite_link": {"description": "Get (or reset) a group's invite link.", "params": {"chat_jid": {"type": "str"}, "reset": {"type": "bool", "default": false}}},

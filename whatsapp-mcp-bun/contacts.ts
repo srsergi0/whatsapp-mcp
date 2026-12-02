@@ -19,9 +19,16 @@ export function bareJid(value: string): string {
   return value.replace(/:\d+(?=@)/, '');
 }
 
-export function readContacts() {
-  const path = join(storeDir, 'whatsapp.db');
+export type ContactRecord = {
+  jid: string;
+  names: string[];
+  nameQuality: number;
+};
+
+export function readContactDirectory(dir = storeDir) {
+  const path = join(dir, 'whatsapp.db');
   const names = new Map<string, string[]>();
+  const quality = new Map<string, number>();
   const aliases = new Map<string, string>();
   const users = new Map<string, Set<string>>();
 
@@ -46,6 +53,7 @@ export function readContacts() {
         ).all();
         for (const row of rows) {
           const jid = bareJid(row.their_jid);
+          if (!jid || jid.endsWith('@g.us') || jid.endsWith('@broadcast') || jid.endsWith('@newsletter')) continue;
           const id = aliases.get(jid) ?? jid;
           const candidates = [row.full_name, row.first_name, row.business_name, row.push_name];
           const byUser = users.get(jid.split('@')[0]) ?? new Set<string>();
@@ -57,6 +65,15 @@ export function readContacts() {
             if (name && !known.includes(name)) known.push(name);
           }
           names.set(id, known);
+          const rowQuality = (row.full_name?.trim() || row.first_name?.trim())
+            ? 0
+            : row.business_name?.trim()
+              ? 1
+              : row.push_name?.trim()
+                ? 2
+                : 3;
+          const prevQuality = quality.get(id);
+          if (prevQuality === undefined || rowQuality < prevQuality) quality.set(id, rowQuality);
         }
       }
     } finally {
@@ -80,7 +97,14 @@ export function readContacts() {
     return known?.size === 1 ? [...known][0] : jid;
   }
 
+  const records: ContactRecord[] = [];
+  for (const [jid, contactNames] of names) {
+    records.push({ jid, names: contactNames, nameQuality: quality.get(jid) ?? 3 });
+  }
+
   return {
+    aliases,
+    records,
     canonical,
     name: (jid: string) => names.get(canonical(jid))?.[0],
     matches: (jid: string, query: string) => {
@@ -93,4 +117,9 @@ export function readContacts() {
       return names.get(id)?.some(name => fold(name).includes(fold(query))) ?? false;
     },
   };
+}
+
+export function readContacts(dir = storeDir) {
+  const { canonical, name, matches } = readContactDirectory(dir);
+  return { canonical, name, matches };
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"mime"
 	"net/http"
 	"os"
 	"os/signal"
@@ -242,7 +243,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		}
 
 		// Determine media type and mime type based on file extension
-		fileExt := strings.ToLower(mediaPath[strings.LastIndex(mediaPath, ".")+1:])
+		fileExt := strings.TrimPrefix(strings.ToLower(filepath.Ext(mediaPath)), ".")
 		var mediaType whatsmeow.MediaType
 		var mimeType string
 
@@ -281,7 +282,39 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Document types (for any other file type)
 		default:
 			mediaType = whatsmeow.MediaDocument
-			mimeType = "application/octet-stream"
+			switch fileExt {
+			case "pdf":
+				mimeType = "application/pdf"
+			case "doc":
+				mimeType = "application/msword"
+			case "docx":
+				mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+			case "xls":
+				mimeType = "application/vnd.ms-excel"
+			case "xlsx":
+				mimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+			case "ppt":
+				mimeType = "application/vnd.ms-powerpoint"
+			case "pptx":
+				mimeType = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+			case "txt":
+				mimeType = "text/plain"
+			case "csv":
+				mimeType = "text/csv"
+			case "json":
+				mimeType = "application/json"
+			case "zip":
+				mimeType = "application/zip"
+			default:
+				if detected := mime.TypeByExtension("." + fileExt); detected != "" {
+					if i := strings.Index(detected, ";"); i >= 0 {
+						detected = strings.TrimSpace(detected[:i])
+					}
+					mimeType = detected
+				} else {
+					mimeType = "application/octet-stream"
+				}
+			}
 		}
 
 		// Upload media to WhatsApp servers
@@ -347,8 +380,10 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 				FileLength:    &resp.FileLength,
 			}
 		case whatsmeow.MediaDocument:
+			baseName := filepath.Base(mediaPath)
 			msg.DocumentMessage = &waProto.DocumentMessage{
-				Title:         proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
+				Title:         proto.String(baseName),
+				FileName:      proto.String(baseName),
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,

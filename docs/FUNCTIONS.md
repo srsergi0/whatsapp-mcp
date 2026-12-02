@@ -5,6 +5,8 @@
 | `session_status` | Estado de conexión y vinculación |
 | `get_messages` | Historial local y búsqueda, en formato compacto o JSON |
 | `inbox` | Chats recientes, pendientes de tu respuesta o pendientes de la suya |
+| `search_groups` | Buscar o listar grupos priorizando actividad reciente, con límite y formato compacto |
+| `search_contacts` | Buscar o listar contactos priorizando actividad reciente, con límite y formato compacto |
 | `receipts` | Eventos de entrega, lectura y reproducción |
 | `report` | Actividad por día, hora, remitente o tipo de archivo |
 | `chat_memory` | Leer, guardar o borrar una nota por conversación |
@@ -51,6 +53,12 @@ chats con el mismo nombre, usa el JID que corresponda.
   con el texto y el remitente guardados.
 - `group` devuelve los datos principales. En `get_group_info`, usa
   `params.view` con `admins`, `members` o `settings` según lo que necesites.
+  En `get_joined_groups` (y en `search_groups`), los resultados se ordenan
+  por actividad reciente, se limitan por defecto a 10 y devuelven solo nombre
+  e ID compacto (`#g...`, reutilizable en todas las herramientas).
+- `search_contacts` busca por nombre o teléfono priorizando contactos con
+  actividad reciente, con límite por defecto de 10 y salida compacta
+  (teléfono o `#c...`, reutilizable en todas las herramientas).
 - `poll` devuelve totales y cuenta el último voto registrado por persona.
   En `get_poll_results`, usa `params.view: "voters"` para ver los votos
   individuales. Los resultados cubren los votos que registró el puente.

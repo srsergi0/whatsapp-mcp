@@ -1,4 +1,5 @@
 import { readContacts } from './contacts';
+import { compactGroupId, formatJoinedGroups, rememberGroupJids } from './directory';
 
 type Fields = Record<string, unknown>;
 
@@ -19,22 +20,28 @@ function pick(value: unknown, fields: string[]): Fields {
   ));
 }
 
-const groupIdentity = ['jid', 'name', 'participant_count'];
 const groupSettings = ['topic', 'is_announce', 'is_locked', 'is_ephemeral', 'disappearing_timer', 'membership_approval', 'member_add_mode'];
 
 export function actionOutput(action: string, result: BridgeResult, args: Fields, detail: boolean): unknown {
   const data = result.data;
+  if (action === 'get_joined_groups') return formatJoinedGroups(data, args, detail);
   if (detail) return result.id ? { id: result.id, data } : data ?? result;
 
   switch (action) {
     case 'get_group_info':
     case 'get_group_info_from_link':
     case 'create_group': {
-      const identity = pick(data, groupIdentity);
-      if (args.view === 'settings') return { ...identity, ...pick(data, groupSettings) };
+      const source = record(data);
+      const rawJid = typeof source.jid === 'string' ? source.jid : '';
+      if (rawJid) rememberGroupJids([rawJid]);
+      const identity: Fields = {
+        ...(rawJid ? { id: compactGroupId(rawJid) } : {}),
+        ...pick(source, ['name', 'participant_count']),
+      };
+      if (args.view === 'settings') return { ...identity, ...pick(source, groupSettings) };
       if (args.view === 'admins' || args.view === 'members') {
         const contacts = readContacts();
-        const members = rows(record(data).participants);
+        const members = rows(source.participants);
         return {
           ...identity,
           [args.view]: members.filter(member => args.view === 'members' || member.is_admin || member.is_super_admin)
