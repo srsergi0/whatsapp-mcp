@@ -22,9 +22,9 @@ function pick(value: unknown, fields: string[]): Fields {
 
 const groupSettings = ['topic', 'is_announce', 'is_locked', 'is_ephemeral', 'disappearing_timer', 'membership_approval', 'member_add_mode'];
 
-export function actionOutput(action: string, result: BridgeResult, args: Fields, detail: boolean): unknown {
+export function actionOutput(action: string, result: BridgeResult, args: Fields, detail: boolean, dir?: string): unknown {
   const data = result.data;
-  if (action === 'get_joined_groups') return formatJoinedGroups(data, args, detail);
+  if (action === 'get_joined_groups') return formatJoinedGroups(data, args, detail, dir);
   if (detail) return result.id ? { id: result.id, data } : data ?? result;
 
   switch (action) {
@@ -40,7 +40,7 @@ export function actionOutput(action: string, result: BridgeResult, args: Fields,
       };
       if (args.view === 'settings') return { ...identity, ...pick(source, groupSettings) };
       if (args.view === 'admins' || args.view === 'members') {
-        const contacts = readContacts();
+        const contacts = readContacts(dir);
         const members = rows(source.participants);
         return {
           ...identity,

@@ -319,7 +319,7 @@ func handleInteractionEvent(client *whatsmeow.Client, messageStore *MessageStore
 		targetID := rm.GetKey().GetID()
 		emoji := rm.GetText()
 		_ = messageStore.StoreReaction(targetID, chatJID, sender, emoji, ts)
-		logEvent("reaction", map[string]interface{}{
+		messageStore.LogEvent("reaction", map[string]interface{}{
 			"chat_jid": chatJID, "sender": sender, "target_id": targetID, "emoji": emoji,
 		})
 		return true
@@ -335,7 +335,7 @@ func handleInteractionEvent(client *whatsmeow.Client, messageStore *MessageStore
 					targetID = rm.GetKey().GetID()
 				}
 				_ = messageStore.StoreReaction(targetID, chatJID, sender, emoji, ts)
-				logEvent("reaction", map[string]interface{}{
+				messageStore.LogEvent("reaction", map[string]interface{}{
 					"chat_jid": chatJID, "sender": sender, "target_id": targetID, "emoji": emoji,
 				})
 			} else if err != nil && logger != nil {
@@ -358,7 +358,7 @@ func handleInteractionEvent(client *whatsmeow.Client, messageStore *MessageStore
 					respStr := evResp.GetResponse().String()
 					extra := evResp.GetExtraGuestCount()
 					_ = messageStore.StoreEventResponse(eventID, chatJID, sender, respStr, extra, ts)
-					logEvent("event_response", map[string]interface{}{
+					messageStore.LogEvent("event_response", map[string]interface{}{
 						"chat_jid": chatJID, "event_id": eventID, "sender": sender,
 						"response": respStr, "extra_guests": extra,
 					})
@@ -380,7 +380,7 @@ func handleInteractionEvent(client *whatsmeow.Client, messageStore *MessageStore
 				if updated := extractTextContent(dec); updated != "" && targetID != "" {
 					_ = messageStore.UpdateMessageContent(targetID, chatJID, updated)
 				}
-				logEvent("secret_update", map[string]interface{}{
+				messageStore.LogEvent("secret_update", map[string]interface{}{
 					"chat_jid": chatJID, "target_id": targetID, "sender": sender,
 					"type": sec.GetSecretEncType().String(),
 				})
@@ -439,7 +439,7 @@ func storeCommentMessage(client *whatsmeow.Client, messageStore *MessageStore, e
 	if targetID != "" {
 		_ = messageStore.StoreQuote(evt.Info.ID, chatJID, targetID, targetSender, "")
 	}
-	logEvent("comment", map[string]interface{}{
+	messageStore.LogEvent("comment", map[string]interface{}{
 		"chat_jid": chatJID, "message_id": evt.Info.ID, "target_id": targetID, "sender": sender,
 	})
 }

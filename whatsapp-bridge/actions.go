@@ -26,8 +26,9 @@ import (
 )
 
 type ActionRequest struct {
-	Action string                 `json:"action"`
-	Params map[string]interface{} `json:"params"`
+	Session string                 `json:"session,omitempty"`
+	Action  string                 `json:"action"`
+	Params  map[string]interface{} `json:"params"`
 }
 
 type ActionResponse struct {
@@ -157,7 +158,7 @@ func logEvent(evtType string, data map[string]interface{}) {
 
 // ---------- main dispatcher ----------
 
-func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore) {
+func registerActionHandler(sessions *SessionManager) {
 	http.HandleFunc("/api/action", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -177,14 +178,86 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 		fail := func(err error) { writeAction(w, false, err.Error(), nil, "") }
 		ok := func(msg string, data interface{}) { writeAction(w, true, msg, data, "") }
 
+		// Global / session-lifecycle actions that operate on SessionManager directly
+		switch req.Action {
+		case "shutdown":
+			ok("shutting down bridge", map[string]interface{}{"bridge_version": bridgeVersion})
+			requestGracefulShutdown()
+			return
+
+		case "list_sessions":
+			ok("sessions", sessions.List())
+			return
+
+		case "create_session":
+			sess, created, err := sessions.Create(pStr(p, "name"), pBool(p, "set_default"))
+			if err != nil {
+				fail(err)
+				return
+			}
+			msg := "session ready"
+			if created {
+				msg = "session created"
+			}
+			data := sess.Status(sess.Name == sessions.DefaultName())
+			data["created"] = created
+			data["next_step"] = fmt.Sprintf("Call session_pair(session=%q, phone=\"519XXXXXXXX\") to link this WhatsApp account.", sess.Name)
+			ok(msg, data)
+			return
+
+		case "set_default_session":
+			name, err := sessions.SetDefault(pStr(p, "name"))
+			if err != nil {
+				fail(err)
+				return
+			}
+			ok("default session updated", map[string]interface{}{"default_session": name})
+			return
+
+		case "remove_session":
+			name := pStr(p, "name")
+			if err := sessions.Remove(name, pBool(p, "delete_data")); err != nil {
+				fail(err)
+				return
+			}
+			ok("session removed", map[string]interface{}{
+				"removed":         name,
+				"default_session": sessions.DefaultName(),
+			})
+			return
+		}
+
+		// Resolve target session (auto-creating named sessions on start_pairing for 1-step UX)
+		sessionRef := strings.TrimSpace(req.Session)
+		if sessionRef == "" {
+			sessionRef = strings.TrimSpace(pStr(p, "session"))
+		}
+		var sess *WhatsAppSession
+		var err error
+		if req.Action == "start_pairing" && sessionRef != "" {
+			sess, _, err = sessions.Create(sessionRef, false)
+		} else {
+			sess, err = sessions.Resolve(sessionRef)
+		}
+		if err != nil {
+			fail(err)
+			return
+		}
+		client := sess.Client
+		messageStore := sess.Store
+		sessPairMgr := sess.PairMgr
+
 		switch req.Action {
 
 		case "get_session_status":
 			data := map[string]interface{}{
-				"connected":      client.IsConnected(),
-				"logged_in":      client.IsLoggedIn(),
-				"bridge_port":    activeBridgePort,
-				"bridge_version": bridgeVersion,
+				"session":         sess.Name,
+				"default_session": sessions.DefaultName(),
+				"sessions_count":  sessions.Count(),
+				"connected":       client.IsConnected(),
+				"logged_in":       client.IsLoggedIn(),
+				"bridge_port":     activeBridgePort,
+				"bridge_version":  bridgeVersion,
 			}
 			if client.Store.ID != nil {
 				data["own_jid"] = client.Store.ID.String()
@@ -196,19 +269,16 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 			}
 			if !client.IsLoggedIn() {
 				data["needs_pairing"] = true
-				for k, v := range pairMgr.snapshot() {
+				for k, v := range sessPairMgr.snapshot() {
 					data[k] = v
 				}
 			}
 			ok("session status", data)
 
-		case "shutdown":
-			ok("shutting down bridge", map[string]interface{}{"bridge_version": bridgeVersion})
-			requestGracefulShutdown()
-
 		case "start_pairing":
 			if client.IsLoggedIn() {
 				data := map[string]interface{}{
+					"session":        sess.Name,
 					"connected":      client.IsConnected(),
 					"logged_in":      true,
 					"already_linked": true,
@@ -222,12 +292,13 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 				return
 			}
 			if phone := pStr(p, "phone"); phone != "" {
-				code, err := pairMgr.requestPairingCode(client, phone)
+				code, err := sessPairMgr.requestPairingCode(client, phone)
 				if err != nil {
 					fail(err)
 					return
 				}
 				ok("pairing code generated", map[string]interface{}{
+					"session":      sess.Name,
 					"method":       "pairing_code",
 					"phone":        digitsOnly(phone),
 					"pairing_code": code,
@@ -237,22 +308,24 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 			}
 			if pStr(p, "method") != "qr" {
 				ok("phone required for pairing code", map[string]interface{}{
+					"session":      sess.Name,
 					"needs_phone":  true,
 					"logged_in":    false,
-					"instructions": "Ask the user for their WhatsApp phone number in international format (digits only, e.g. 519XXXXXXXX) and call session_pair with phone. Pass method='qr' only if the user explicitly requests a QR code.",
+					"instructions": fmt.Sprintf("Ask the user for their WhatsApp phone number in international format (digits only, e.g. 519XXXXXXXX) and call session_pair(session=%q, phone=\"...\"). Pass method='qr' only if the user explicitly requests a QR code.", sess.Name),
 				})
 				return
 			}
-			qrCode, qrASCII, err := pairMgr.waitForQR(client, 15*time.Second)
+			qrCode, qrASCII, err := sessPairMgr.waitForQR(client, 15*time.Second)
 			if err != nil {
 				fail(err)
 				return
 			}
 			if client.IsLoggedIn() {
-				ok("already linked", map[string]interface{}{"connected": client.IsConnected(), "logged_in": true})
+				ok("already linked", map[string]interface{}{"session": sess.Name, "connected": client.IsConnected(), "logged_in": true})
 				return
 			}
 			ok("qr ready", map[string]interface{}{
+				"session":      sess.Name,
 				"method":       "qr",
 				"qr_code":      qrCode,
 				"qr_ascii":     qrASCII,
@@ -399,14 +472,14 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 				fail(err)
 				return
 			}
-			appendJSONL("store/polls.jsonl", map[string]interface{}{
+			appendJSONL(messageStore.Path("polls.jsonl"), map[string]interface{}{
 				"id": string(resp.ID), "chat_jid": chat.String(), "question": pStr(p, "question"),
 				"options": options, "ts": time.Now().Format(time.RFC3339),
 			})
 			writeAction(w, true, "poll sent", nil, string(resp.ID))
 
 		case "get_poll_results":
-			result, err := pollResults("store/polls.jsonl", "store/poll_votes.jsonl", pStr(p, "poll_id"), func(voter string) string {
+			result, err := pollResults(messageStore.Path("polls.jsonl"), messageStore.Path("poll_votes.jsonl"), pStr(p, "poll_id"), func(voter string) string {
 				jid, err := parseJID(voter)
 				if err != nil {
 					return voter
@@ -2019,7 +2092,7 @@ func registerActionHandler(client *whatsmeow.Client, messageStore *MessageStore)
 			if limit <= 0 {
 				limit = 50
 			}
-			rows, err := recentEvents("store/events.jsonl", min(limit, 100), pStr(p, "type"), pStr(p, "chat_jid"))
+			rows, err := recentEvents(messageStore.Path("events.jsonl"), min(limit, 100), pStr(p, "type"), pStr(p, "chat_jid"))
 			if err != nil {
 				fail(err)
 				return

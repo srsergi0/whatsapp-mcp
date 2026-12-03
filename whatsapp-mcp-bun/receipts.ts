@@ -21,10 +21,10 @@ const receiptState: Record<string, { rank: number; label: string }> = {
   played: { rank: 3, label: 'played' },
 };
 
-export async function readReceipts(chat: string | undefined, id: string | undefined, limit: number, detail: boolean) {
-  const path = join(storeDir, 'events.jsonl');
+export async function readReceipts(chat: string | undefined, id: string | undefined, limit: number, detail: boolean, dir = storeDir) {
+  const path = join(dir, 'events.jsonl');
   if (!existsSync(path)) return [];
-  const contacts = detail ? undefined : readContacts();
+  const contacts = detail ? undefined : readContacts(dir);
   const raw: Event[] = [];
   const latest = new Map<string, { at: string; rank: number; chat: string; message: string; reader: string; status: string }>();
 

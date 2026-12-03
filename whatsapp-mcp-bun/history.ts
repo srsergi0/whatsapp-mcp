@@ -8,13 +8,20 @@ import { localShort, renderMessage, shortId } from './compact';
 import { fold, readContacts } from './contacts';
 import { resolveChatRef } from './directory';
 import { readReceipts } from './receipts';
+import { resolveSessionStoreDir } from './sessions';
 
-const historyPath = join(storeDir, 'messages.db');
-const agentPath = join(storeDir, 'assistant.db');
 export type ReadState = Map<string, string | undefined>;
 
-function read<T>(operation: (db: Database) => T): T {
-  const db = new Database(historyPath, { readonly: true });
+function historyPathFor(dir = storeDir): string {
+  return join(dir, 'messages.db');
+}
+
+function agentPathFor(dir = storeDir): string {
+  return join(dir, 'assistant.db');
+}
+
+function read<T>(operation: (db: Database) => T, dir = storeDir): T {
+  const db = new Database(historyPathFor(dir), { readonly: true });
   try {
     return operation(db);
   } finally {
@@ -29,22 +36,27 @@ function newestIncoming(db: Database, chat: string): string | undefined {
   `).get(chat)?.id;
 }
 
-function chatJid(chat: string): string {
-  const resolved = resolveChatRef(chat);
+function chatJid(chat: string, dir = storeDir): string {
+  const resolved = resolveChatRef(chat, dir);
   return /^\+?\d+$/.test(resolved) ? `${resolved.replace(/^\+/, '')}@s.whatsapp.net` : resolved;
 }
 
-export function guardReply(seen: ReadState, chat: string) {
-  const jid = chatJid(chat);
-  if (seen.has(jid) && read(db => newestIncoming(db, jid)) !== seen.get(jid)) {
+function stateKey(sessionName: string, jid: string): string {
+  return `${sessionName}\0${jid}`;
+}
+
+export function guardReply(seen: ReadState, chat: string, dir = storeDir, sessionName = 'default') {
+  const jid = chatJid(chat, dir);
+  const key = stateKey(sessionName, jid);
+  if (seen.has(key) && existsSync(historyPathFor(dir)) && read(db => newestIncoming(db, jid), dir) !== seen.get(key)) {
     throw new Error('Hay mensajes nuevos en el chat. Lee los mensajes antes de responder.');
   }
 }
 
-function expandId(db: Database, value: string, chat?: string): string {
+function expandId(db: Database, value: string, chat?: string, dir = storeDir): string {
   if (/^#[a-z0-9]{17,}$/i.test(value)) return value.slice(1);
   if (!/^#?[a-z0-9]{5,16}$/i.test(value)) return value;
-  const jid = chat ? chatJid(chat) : null;
+  const jid = chat ? chatJid(chat, dir) : null;
   const lookup = (sql: string, term: string) => db.query<{ id: string }, [string, string | null, string | null]>(
     'SELECT DISTINCT id FROM messages WHERE ' + sql + ' AND (? IS NULL OR chat_jid = ?) LIMIT 2',
   ).all(term, jid, jid);
@@ -59,16 +71,17 @@ function expandId(db: Database, value: string, chat?: string): string {
   return value;
 }
 
-export function resolveMessageId(value: string, chat?: string): string {
+export function resolveMessageId(value: string, chat?: string, dir = storeDir): string {
   if (/^#[a-z0-9]{17,}$/i.test(value)) return value.slice(1);
   if (!/^#?[a-z0-9]{5,16}$/i.test(value)) return value;
-  if (!existsSync(historyPath)) {
+  if (!existsSync(historyPathFor(dir))) {
     if (value.startsWith('#')) throw new Error('ID corto no encontrado en el historial.');
     return value;
   }
-  return read(db => expandId(db, value, chat));
+  return read(db => expandId(db, value, chat, dir), dir);
 }
 
+const sessionOpt = z.string().trim().min(1).describe('Optional WhatsApp session name (defaults to active default session).').optional();
 const isoDate = z.union([z.iso.date(), z.iso.datetime({ offset: true })]);
 const dateBoundary = z.string().refine(value => isoDate.safeParse(value).success, 'Use an ISO date or timestamp.');
 const messageQuery = z.object({
@@ -85,6 +98,7 @@ const messageQuery = z.object({
   offset: z.number().int().min(0).default(0),
   max_chars: z.number().int().min(0).max(10_000).default(350).describe('Per compact message; 0 is full text.'),
   format: z.enum(['compact', 'json']).default('compact'),
+  session: sessionOpt,
 });
 
 type Message = {
@@ -115,12 +129,12 @@ function calendarBoundary(value: string | undefined, nextDay = false): string | 
   return date.toISOString();
 }
 
-function resolveChat(db: Database, input: string, contacts: Contacts): string {
-  const expanded = resolveChatRef(input);
+function resolveChat(db: Database, input: string, contacts: Contacts, dir = storeDir): string {
+  const expanded = resolveChatRef(input, dir);
   if (expanded.includes('@')) return expanded;
   const chats = db.query<{ jid: string; name: string | null }, []>('SELECT jid, name FROM chats').all();
   if (/^\+?\d+$/.test(expanded)) {
-    const jid = chatJid(expanded);
+    const jid = chatJid(expanded, dir);
     return chats.find(chat => chat.jid === jid)?.jid
       ?? chats.find(chat => contacts.canonical(chat.jid) === contacts.canonical(jid))?.jid
       ?? jid;
@@ -253,7 +267,7 @@ export function findMediaMessages(
   const contacts = readContacts(dir);
   const db = new Database(dbPath, { readonly: true });
   try {
-    const jid = resolveChat(db, input.chat_jid, contacts);
+    const jid = resolveChat(db, input.chat_jid, contacts, dir);
     db.function('fold_text', { deterministic: true }, fold);
     db.function('sender_matches', { deterministic: true }, (stored: string | null, chat: string, mine: number, filter: string) => {
       if (fold(filter) === 'me' || fold(filter) === 'yo') return Number(!!mine);
@@ -393,20 +407,20 @@ export function saveDownloadedMedia(
   return absDest;
 }
 
-export function quoteFromHistory(input: { chat: string; id: string; sender: string; text: string }) {
-  const contacts = readContacts();
-  const stored = existsSync(historyPath) ? read(db => {
-    const chat = input.chat ? resolveChat(db, input.chat, contacts) : null;
-    const id = expandId(db, input.id, chat ?? undefined);
+export function quoteFromHistory(input: { chat: string; id: string; sender: string; text: string }, dir = storeDir) {
+  const contacts = readContacts(dir);
+  const stored = existsSync(historyPathFor(dir)) ? read(db => {
+    const chat = input.chat ? resolveChat(db, input.chat, contacts, dir) : null;
+    const id = expandId(db, input.id, chat ?? undefined, dir);
     const rows = db.query<Pick<Message, 'id' | 'chat_jid' | 'sender' | 'content'>, [string, string | null, string | null]>(
       'SELECT id, chat_jid, sender, content FROM messages WHERE id = ? AND (? IS NULL OR chat_jid = ?) LIMIT 2',
     ).all(id, chat, chat);
     if (rows.length > 1) throw new Error('ID presente en varios chats. Indica el chat.');
     return rows[0];
-  }) : undefined;
+  }, dir) : undefined;
   if (!stored) {
     if (input.chat && input.text && !input.id.startsWith('#') && (!input.chat.endsWith('@g.us') || input.sender)) {
-      return { chat_jid: chatJid(input.chat), quoted_message_id: input.id };
+      return { chat_jid: chatJid(input.chat, dir), quoted_message_id: input.id };
     }
     throw new Error('Mensaje citado no encontrado. Lee el historial del chat y usa su ID.');
   }
@@ -519,23 +533,25 @@ export function createHistoryTools(seen: ReadState) {
       description: 'Read/search history by chat, text, sender, date or file.',
       schema: messageQuery,
       run: (input: z.infer<typeof messageQuery>) => {
-        const { chat_jid, query, sender, after, before, after_message_id, unseen_only, media_type, filename, limit, offset, max_chars, format } = input;
+        const { chat_jid, query, sender, after, before, after_message_id, unseen_only, media_type, filename, limit, offset, max_chars, format, session } = input;
         if ((after_message_id || unseen_only) && !chat_jid) throw new Error('La lectura incremental requiere un chat.');
-        if (!existsSync(historyPath)) return format === 'json' ? { messages: [] } : 'Sin mensajes.';
-        const contacts = readContacts();
+        const { session: sessName, dir } = resolveSessionStoreDir(session);
+        if (!existsSync(historyPathFor(dir))) return format === 'json' ? { messages: [] } : 'Sin mensajes.';
+        const contacts = readContacts(dir);
         const [afterTime, beforeTime] = [calendarBoundary(after), calendarBoundary(before, true)];
         if (afterTime && beforeTime && afterTime >= beforeTime) throw new Error('Rango de fechas vacío.');
         const { jid, rows, incremental, tracksCursor, enrichments } = read(db => db.transaction(() => {
-          const jid = chat_jid ? resolveChat(db, chat_jid, contacts) : null;
+          const jid = chat_jid ? resolveChat(db, chat_jid, contacts, dir) : null;
           db.function('fold_text', { deterministic: true }, fold);
           db.function('sender_matches', { deterministic: true }, (stored: string | null, chat: string, mine: number, filter: string) => {
             if (fold(filter) === 'me' || fold(filter) === 'yo') return Number(!!mine);
             return Number(contacts.matches(knownSender(stored, chat), filter));
           });
           const filters: string[] = [];
-          let anchor = jid && unseen_only ? cursors.get(jid) : undefined;
+          const cursorKey = jid ? stateKey(sessName, jid) : '';
+          let anchor = jid && unseen_only ? cursors.get(cursorKey) : undefined;
           if (jid && after_message_id) {
-            const messageId = expandId(db, after_message_id, jid);
+            const messageId = expandId(db, after_message_id, jid, dir);
             anchor = db.query<Cursor, [string, string]>(
               'SELECT rowid AS row_key, julianday(timestamp) AS sort_time FROM messages WHERE chat_jid = ? AND id = ?',
             ).get(jid, messageId) ?? undefined;
@@ -550,7 +566,7 @@ export function createHistoryTools(seen: ReadState) {
           const mediaSql = buildMediaSqlFilter(media_type, filename);
           filterBy('m.chat_jid = ?', jid);
           filterBy('instr(fold_text(m.content), ?) > 0', query && fold(query));
-          filterBy('sender_matches(m.sender, m.chat_jid, m.is_from_me, ?) = 1', sender ? resolveChatRef(sender) : undefined);
+          filterBy('sender_matches(m.sender, m.chat_jid, m.is_from_me, ?) = 1', sender ? resolveChatRef(sender, dir) : undefined);
           filterBy('julianday(m.timestamp) >= julianday(?)', afterTime);
           filterBy('julianday(m.timestamp) < julianday(?)', beforeTime);
           filters.push(...mediaSql.clauses);
@@ -573,12 +589,12 @@ export function createHistoryTools(seen: ReadState) {
           const tracksCursor = unfiltered && offset === 0 && !after_message_id;
           if (jid && tracksCursor) {
             const newest = incremental ? rows[Math.min(rows.length, limit) - 1] : rows[0];
-            if (newest?.sort_time != null) cursors.set(jid, newest);
-            if (!incremental || rows.length <= limit) seen.set(jid, newestIncoming(db, jid));
+            if (newest?.sort_time != null) cursors.set(cursorKey, newest);
+            if (!incremental || rows.length <= limit) seen.set(cursorKey, newestIncoming(db, jid));
           }
           const enrichments = loadMessageEnrichments(db, rows.slice(0, limit), contacts);
           return { jid, rows, incremental, tracksCursor, enrichments };
-        })());
+        })(), dir);
         const moreUnseen = rows.length > limit && incremental && unseen_only && tracksCursor;
         const next = rows.length > limit && !moreUnseen ? offset + limit : undefined;
         const messages = rows.slice(0, limit).map(({ row_key, sort_time, ...row }) => {
@@ -628,10 +644,12 @@ export function createHistoryTools(seen: ReadState) {
         view: z.enum(['recent', 'needs_reply', 'follow_ups']).default('recent'),
         limit: z.number().int().min(1).max(100).default(20),
         format: z.enum(['compact', 'json']).default('compact'),
+        session: sessionOpt,
       }),
-      run: ({ view, limit, format }: { view: string; limit: number; format: string }) => {
-        if (!existsSync(historyPath)) return format === 'json' ? [] : 'Sin chats.';
-        const contacts = readContacts();
+      run: ({ view, limit, format, session }: { view: string; limit: number; format: string; session?: string }) => {
+        const { dir } = resolveSessionStoreDir(session);
+        if (!existsSync(historyPathFor(dir))) return format === 'json' ? [] : 'Sin chats.';
+        const contacts = readContacts(dir);
         const rows = read(db => db.query<{ jid: string; name: string | null; timestamp: string; is_from_me: number; preview: string }, [string, number, number]>(`
           SELECT c.jid, c.name, m.timestamp, m.is_from_me,
                  substr(coalesce(m.content, ''), 1, 180) AS preview
@@ -641,7 +659,7 @@ export function createHistoryTools(seen: ReadState) {
           WHERE m.chat_jid NOT LIKE '%@newsletter' AND m.chat_jid <> 'status@broadcast'
             AND (? = 'recent' OR m.is_from_me = ?)
           ORDER BY m.timestamp DESC, m.rowid DESC LIMIT ?
-        `).all(view, view === 'follow_ups' ? 1 : 0, limit))
+        `).all(view, view === 'follow_ups' ? 1 : 0, limit), dir)
           .map(row => ({ ...row, name: contacts.name(row.jid) ?? row.name }));
         if (format === 'json') return rows;
         return rows.map(row => {
@@ -660,13 +678,15 @@ export function createHistoryTools(seen: ReadState) {
         message_id: z.string().optional(),
         limit: z.number().int().min(1).max(100).default(25),
         detail: z.boolean().default(false),
+        session: sessionOpt,
       }),
-      run: async ({ chat_jid, message_id, limit, detail }: {
-        chat_jid?: string; message_id?: string; limit: number; detail: boolean;
+      run: async ({ chat_jid, message_id, limit, detail, session }: {
+        chat_jid?: string; message_id?: string; limit: number; detail: boolean; session?: string;
       }) => {
-        const chat = chat_jid ? chatJid(chat_jid) : undefined;
-        const id = message_id ? resolveMessageId(message_id, chat) : undefined;
-        const result = await readReceipts(chat, id, limit, detail);
+        const { dir } = resolveSessionStoreDir(session);
+        const chat = chat_jid ? chatJid(chat_jid, dir) : undefined;
+        const id = message_id ? resolveMessageId(message_id, chat, dir) : undefined;
+        const result = await readReceipts(chat, id, limit, detail, dir);
         return detail || result.length ? result : 'Sin recibos registrados.';
       },
     },
@@ -677,12 +697,14 @@ export function createHistoryTools(seen: ReadState) {
         chat_jid: z.string().optional(),
         days: z.number().int().min(1).max(365).default(7),
         limit: z.number().int().min(1).max(100).default(20),
+        session: sessionOpt,
       }),
-      run: ({ breakdown, chat_jid, days, limit }: {
-        breakdown: 'day' | 'hour' | 'sender' | 'media'; chat_jid?: string; days: number; limit: number;
+      run: ({ breakdown, chat_jid, days, limit, session }: {
+        breakdown: 'day' | 'hour' | 'sender' | 'media'; chat_jid?: string; days: number; limit: number; session?: string;
       }) => {
-        if (!existsSync(historyPath)) return { total: 0, rows: [] };
-        const contacts = readContacts();
+        const { dir } = resolveSessionStoreDir(session);
+        if (!existsSync(historyPathFor(dir))) return { total: 0, rows: [] };
+        const contacts = readContacts(dir);
         const field = {
           day: "strftime('%Y-%m-%d', timestamp, 'localtime')",
           hour: "strftime('%H:00', timestamp, 'localtime')",
@@ -691,7 +713,7 @@ export function createHistoryTools(seen: ReadState) {
         }[breakdown];
         type Bucket = { bucket: string; messages: number; sent: number; received: number; total: number };
         const data = read(db => {
-          const jid = chat_jid ? resolveChat(db, chat_jid, contacts) : null;
+          const jid = chat_jid ? resolveChat(db, chat_jid, contacts, dir) : null;
           if (breakdown === 'sender') {
             db.function('canonical_sender', { deterministic: true }, (sender: string | null, chat: string) =>
               contacts.canonical(knownSender(sender, chat)) || '?');
@@ -704,7 +726,7 @@ export function createHistoryTools(seen: ReadState) {
             WHERE julianday(timestamp) >= julianday('now', ?) AND (? IS NULL OR chat_jid = ?)
             GROUP BY bucket ORDER BY messages DESC, bucket LIMIT ?
           `).all(`-${days} days`, jid, jid, limit);
-        });
+        }, dir);
         return { total: data[0]?.total ?? 0, rows: data.map(({ total, ...row }) => ({
           ...row, ...(breakdown === 'sender' && contacts.name(row.bucket) ? { name: contacts.name(row.bucket) } : {}),
         })) };
@@ -713,14 +735,15 @@ export function createHistoryTools(seen: ReadState) {
     chat_memory: {
       description: 'Read, save or remove persistent notes about a chat.',
       schema: z.discriminatedUnion('action', [
-        z.object({ action: z.literal('get'), chat_jid: z.string().min(1) }),
-        z.object({ action: z.literal('set'), chat_jid: z.string().min(1), note: z.string().min(1).max(4000) }),
-        z.object({ action: z.literal('delete'), chat_jid: z.string().min(1) }),
+        z.object({ action: z.literal('get'), chat_jid: z.string().min(1), session: sessionOpt }),
+        z.object({ action: z.literal('set'), chat_jid: z.string().min(1), note: z.string().min(1).max(4000), session: sessionOpt }),
+        z.object({ action: z.literal('delete'), chat_jid: z.string().min(1), session: sessionOpt }),
       ]),
-      run: (input: { action: string; chat_jid: string; note?: string }) => {
-        const key = resolveChatRef(input.chat_jid);
-        mkdirSync(storeDir, { recursive: true, mode: 0o700 });
-        const db = new Database(agentPath);
+      run: (input: { action: string; chat_jid: string; note?: string; session?: string }) => {
+        const { dir } = resolveSessionStoreDir(input.session);
+        const key = resolveChatRef(input.chat_jid, dir);
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const db = new Database(agentPathFor(dir));
         try {
           db.run('CREATE TABLE IF NOT EXISTS chat_memory (chat_jid TEXT PRIMARY KEY, note TEXT NOT NULL)');
           if (input.action === 'set') {

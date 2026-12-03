@@ -26,7 +26,6 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
-	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -45,18 +44,48 @@ type Message struct {
 
 // Database handler for storing message history
 type MessageStore struct {
-	db *sql.DB
+	db  *sql.DB
+	dir string
 }
 
-// Initialize message store
+// Dir returns the store directory for this session (defaults to "store").
+func (store *MessageStore) Dir() string {
+	if store == nil || store.dir == "" {
+		return "store"
+	}
+	return store.dir
+}
+
+// Path joins a relative file name onto this session's store directory.
+func (store *MessageStore) Path(rel string) string {
+	return filepath.Join(store.Dir(), rel)
+}
+
+// LogEvent appends a timestamped event record into this session's events.jsonl.
+func (store *MessageStore) LogEvent(evtType string, data map[string]interface{}) {
+	data["type"] = evtType
+	data["ts"] = time.Now().Format(time.RFC3339)
+	appendJSONL(store.Path("events.jsonl"), data)
+}
+
+// Initialize message store in the default "store" directory.
 func NewMessageStore() (*MessageStore, error) {
+	return NewMessageStoreAt("store")
+}
+
+// NewMessageStoreAt initializes a SQLite message store (WAL mode + busy timeout) inside dir.
+func NewMessageStoreAt(dir string) (*MessageStore, error) {
+	if dir == "" {
+		dir = "store"
+	}
 	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0700); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create store directory: %v", err)
 	}
 
-	// Open SQLite database for messages
-	db, err := sql.Open("sqlite3", "file:store/messages.db?_foreign_keys=on")
+	// Open SQLite database for messages with WAL + busy_timeout for safe multi-session concurrency
+	dsn := fmt.Sprintf("file:%s?_foreign_keys=on&_journal_mode=WAL&_busy_timeout=5000", filepath.ToSlash(filepath.Join(dir, "messages.db")))
+	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open message database: %v", err)
 	}
@@ -111,7 +140,7 @@ func NewMessageStore() (*MessageStore, error) {
 		return nil, fmt.Errorf("failed to create interaction tables: %v", err)
 	}
 
-	return &MessageStore{db: db}, nil
+	return &MessageStore{db: db, dir: dir}, nil
 }
 
 // Close the database connection
@@ -367,6 +396,7 @@ type SendMessageResponse struct {
 
 // SendMessageRequest represents the request body for the send message API
 type SendMessageRequest struct {
+	Session    string   `json:"session,omitempty"`
 	Recipient  string   `json:"recipient"`
 	Message    string   `json:"message"`
 	MediaPath  string   `json:"media_path,omitempty"`
@@ -802,6 +832,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 
 // DownloadMediaRequest represents the request body for the download media API
 type DownloadMediaRequest struct {
+	Session   string `json:"session,omitempty"`
 	MessageID string `json:"message_id"`
 	ChatJID   string `json:"chat_jid"`
 	Part      string `json:"part,omitempty"` // ""|"sticker"|"audio"|"both" (for Audio Stickers)
@@ -886,7 +917,7 @@ func downloadStickerAudio(client *whatsmeow.Client, messageStore *MessageStore, 
 	if url == "" || len(mediaKey) == 0 || len(fileSHA256) == 0 || len(fileEncSHA256) == 0 {
 		return false, "", "", fmt.Errorf("incomplete sticker audio metadata for download")
 	}
-	chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(chatJID, ":", "_"))
+	chatDir := filepath.Join(messageStore.Dir(), strings.ReplaceAll(chatJID, ":", "_"))
 	if err := os.MkdirAll(chatDir, 0755); err != nil {
 		return false, "", "", fmt.Errorf("failed to create chat directory: %v", err)
 	}
@@ -987,7 +1018,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	var err error
 
 	// First, check if we already have this file
-	chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(chatJID, ":", "_"))
+	chatDir := filepath.Join(messageStore.Dir(), strings.ReplaceAll(chatJID, ":", "_"))
 	localPath := ""
 
 	// Get media info from the database
@@ -1105,8 +1136,8 @@ func extractDirectPathFromURL(rawURL string) string {
 	return "/" + parts[1]
 }
 
-// Start a REST API server to expose the WhatsApp client functionality
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int, token string) (int, error) {
+// Start a REST API server to expose the WhatsApp client functionality across all active sessions
+func startRESTServer(sessions *SessionManager, port int, token string) (int, error) {
 	// Handler for sending messages
 	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
@@ -1133,18 +1164,24 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
-		fmt.Println("Received request to send message")
+		w.Header().Set("Content-Type", "application/json")
+		sess, err := sessions.Resolve(req.Session)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(SendMessageResponse{Success: false, Message: err.Error()})
+			return
+		}
+
+		fmt.Printf("[%s] Received request to send message\n", sess.Name)
 
 		// Send the message
-		success, message, msgID := sendWhatsAppMessageOpts(client, messageStore, req.Recipient, req.Message, req.MediaPath, SendMediaOptions{
+		success, message, msgID := sendWhatsAppMessageOpts(sess.Client, sess.Store, req.Recipient, req.Message, req.MediaPath, SendMediaOptions{
 			VoiceNote:  req.VoiceNote,
 			Gif:        req.Gif,
 			Mentions:   req.Mentions,
 			MentionAll: req.MentionAll,
 		})
-		fmt.Println("Message sent", success, message)
-		// Set response headers
-		w.Header().Set("Content-Type", "application/json")
+		fmt.Printf("[%s] Message sent %v %s\n", sess.Name, success, message)
 
 		// Set appropriate status code
 		if !success {
@@ -1183,8 +1220,15 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		part := strings.ToLower(strings.TrimSpace(req.Part))
 		w.Header().Set("Content-Type", "application/json")
 
+		sess, err := sessions.Resolve(req.Session)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(DownloadMediaResponse{Success: false, Message: err.Error()})
+			return
+		}
+
 		if part == "audio" {
-			okAud, audName, audPath, audErr := downloadStickerAudio(client, messageStore, req.MessageID, req.ChatJID)
+			okAud, audName, audPath, audErr := downloadStickerAudio(sess.Client, sess.Store, req.MessageID, req.ChatJID)
 			if !okAud || audErr != nil {
 				w.WriteHeader(http.StatusInternalServerError)
 				json.NewEncoder(w).Encode(DownloadMediaResponse{
@@ -1203,7 +1247,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		}
 
 		// Download the primary media
-		success, mediaType, filename, path, err := downloadMedia(client, messageStore, req.MessageID, req.ChatJID)
+		success, mediaType, filename, path, err := downloadMedia(sess.Client, sess.Store, req.MessageID, req.ChatJID)
 
 		// Handle download result
 		if !success || err != nil {
@@ -1227,7 +1271,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			Path:     path,
 		}
 		if part == "both" {
-			if okAud, audName, audPath, audErr := downloadStickerAudio(client, messageStore, req.MessageID, req.ChatJID); okAud && audErr == nil {
+			if okAud, audName, audPath, audErr := downloadStickerAudio(sess.Client, sess.Store, req.MessageID, req.ChatJID); okAud && audErr == nil {
 				resp.AudioFilename = audName
 				resp.AudioPath = audPath
 			}
@@ -1237,7 +1281,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		json.NewEncoder(w).Encode(resp)
 	})
 
-	registerActionHandler(client, messageStore)
+	registerActionHandler(sessions)
 
 	// Bind local loopback listener (auto-selecting a free port when port == 0)
 	ln, boundPort, err := bindLocalListener(port)
@@ -1267,141 +1311,17 @@ func main() {
 
 	// Set up logger
 	logger := waLog.Stdout("Client", "INFO", true)
-	logger.Infof("Starting WhatsApp client (%s)...", deviceName)
+	logger.Infof("Starting WhatsApp multi-session bridge (%s)...", deviceName)
 
-	// Create database connection for storing session data
+	// Create database logger for session stores
 	dbLog := waLog.Stdout("Database", "INFO", true)
 
-	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0700); err != nil {
-		logger.Errorf("Failed to create store directory: %v", err)
-		return
-	}
-
-	container, err := sqlstore.New(context.Background(), "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
+	sessionMgr, err := NewSessionManager("store", logger, dbLog)
 	if err != nil {
-		logger.Errorf("Failed to connect to database: %v", err)
+		logger.Errorf("Failed to initialize session manager: %v", err)
 		return
 	}
-
-	// Get device store - This contains session information
-	deviceStore, err := container.GetFirstDevice(context.Background())
-	if err != nil {
-		if err == sql.ErrNoRows {
-			// No device exists, create one
-			deviceStore = container.NewDevice()
-			logger.Infof("Created new device")
-		} else {
-			logger.Errorf("Failed to get device: %v", err)
-			return
-		}
-	}
-
-	// Create client instance
-	client := whatsmeow.NewClient(deviceStore, logger)
-	if client == nil {
-		logger.Errorf("Failed to create WhatsApp client")
-		return
-	}
-
-	// Optional HTTP/HTTPS/SOCKS5 proxy via WHATSAPP_PROXY
-	configureClientProxy(client, logger)
-
-	// Initialize message store
-	messageStore, err := NewMessageStore()
-	if err != nil {
-		logger.Errorf("Failed to initialize message store: %v", err)
-		return
-	}
-	defer messageStore.Close()
-
-	// Setup event handling for messages and history sync
-	client.AddEventHandler(func(evt interface{}) {
-		switch v := evt.(type) {
-		case *events.Message:
-			// Log revocations/edits and sync them into local messages.db
-			if pm := v.Message.GetProtocolMessage(); pm != nil {
-				switch pm.GetType() {
-				case waProto.ProtocolMessage_REVOKE:
-					revokedID := pm.GetKey().GetID()
-					logEvent("revoke", map[string]interface{}{
-						"chat_jid": v.Info.Chat.String(), "sender": v.Info.Sender.String(),
-						"revoked_id": revokedID,
-					})
-					if err := messageStore.MarkMessageRevoked(revokedID, v.Info.Chat.String()); err != nil {
-						logger.Warnf("Failed to mark revoked message %s: %v", revokedID, err)
-					}
-				case waProto.ProtocolMessage_MESSAGE_EDIT:
-					targetID := pm.GetKey().GetID()
-					if editedText := extractTextContent(pm.GetEditedMessage()); editedText != "" {
-						if err := messageStore.UpdateMessageContent(targetID, v.Info.Chat.String(), editedText); err != nil {
-							logger.Warnf("Failed to update edited message %s: %v", targetID, err)
-						}
-					}
-				}
-			}
-			if v.Message.GetPollUpdateMessage() != nil {
-				if vote, verr := client.DecryptPollVote(context.Background(), v); verr == nil && vote != nil {
-					hashes := []string{}
-					for _, h := range vote.SelectedOptions {
-						hashes = append(hashes, fmt.Sprintf("%x", h))
-					}
-					pollID := v.Message.GetPollUpdateMessage().GetPollCreationMessageKey().GetID()
-					appendJSONL("store/poll_votes.jsonl", map[string]interface{}{
-						"poll_id": pollID, "chat_jid": v.Info.Chat.String(),
-						"voter": v.Info.Sender.String(), "selected_hashes": hashes,
-						"ts": v.Info.Timestamp.Format(time.RFC3339Nano),
-					})
-					logEvent("poll_vote", map[string]interface{}{"poll_id": pollID, "chat_jid": v.Info.Chat.String(), "voter": v.Info.Sender.String()})
-				}
-			}
-			// Handle reactions, encrypted reactions, event RSVPs, secret updates, and community comments
-			if handleInteractionEvent(client, messageStore, v, logger) {
-				return
-			}
-			// Process regular messages
-			handleMessage(client, messageStore, v, logger)
-
-		case *events.Receipt:
-			ids := []string{}
-			for _, id := range v.MessageIDs {
-				ids = append(ids, string(id))
-			}
-			logEvent("receipt", map[string]interface{}{
-				"chat_jid": v.Chat.String(), "sender": v.Sender.String(),
-				"message_ids": ids, "receipt_type": string(v.Type),
-			})
-
-		case *events.CallOffer:
-			logEvent("call_offer", map[string]interface{}{
-				"call_id": v.CallID, "caller": v.CallCreator.String(),
-				"from": v.From.String(), "group_jid": v.GroupJID.String(),
-			})
-
-		case *events.Presence:
-			logEvent("presence", map[string]interface{}{
-				"from": v.From.String(), "unavailable": v.Unavailable,
-				"last_seen": v.LastSeen.Format(time.RFC3339),
-			})
-
-		case *events.ChatPresence:
-			logEvent("chat_presence", map[string]interface{}{
-				"chat_jid": v.Chat.String(), "sender": v.Sender.String(),
-				"state": string(v.State), "media": string(v.Media),
-			})
-
-		case *events.HistorySync:
-			// Process history sync events
-			handleHistorySync(client, messageStore, v, logger)
-
-		case *events.Connected:
-			pairMgr.clearOnLogin()
-			logger.Infof("Connected to WhatsApp")
-
-		case *events.LoggedOut:
-			logger.Warnf("Device logged out, please scan QR code to log in again")
-		}
-	})
+	defer sessionMgr.ShutdownAll()
 
 	// Start local REST API immediately so MCP tools can inspect status and pair in-chat
 	explicitPort := 0
@@ -1413,41 +1333,37 @@ func main() {
 		logger.Errorf("Failed to initialize bridge token: %v", err)
 		return
 	}
-	boundPort, err := startRESTServer(client, messageStore, explicitPort, token)
+	boundPort, err := startRESTServer(sessionMgr, explicitPort, token)
 	if err != nil {
 		logger.Errorf("Failed to start REST API server: %v", err)
 		return
 	}
 
-	// Connect to WhatsApp or wait for in-chat pairing (pairing code preferred)
-	if client.Store.ID == nil {
+	// Connect all already-paired sessions concurrently inside this shared bridge process
+	sessionMgr.ConnectAll()
+
+	// Backwards-compatible CLI pairing for the default session when not linked yet
+	if defaultSess, derr := sessionMgr.Resolve(""); derr == nil && defaultSess.Client.Store.ID == nil {
 		if pairPhone := os.Getenv("PAIR_PHONE"); pairPhone != "" {
-			if _, err := pairMgr.requestPairingCode(client, pairPhone); err != nil {
+			if _, err := defaultSess.PairMgr.requestPairingCode(defaultSess.Client, pairPhone); err != nil {
 				logger.Errorf("Failed to request pairing code: %v", err)
 			}
 		} else if os.Getenv("PAIR_QR") == "1" {
-			if err := pairMgr.startQR(client, true); err != nil {
+			if err := defaultSess.PairMgr.startQR(defaultSess.Client, true); err != nil {
 				logger.Errorf("Failed to start QR pairing: %v", err)
 			}
 		} else {
-			fmt.Println("\nWhatsApp is not linked yet.")
+			fmt.Println("\nDefault WhatsApp session is not linked yet.")
 			fmt.Println("Call session_pair(phone=\"519XXXXXXXX\") from your AI agent to get an 8-digit pairing code,")
 			fmt.Println("or start the bridge with PAIR_PHONE=519XXXXXXXX (set PAIR_QR=1 if you prefer QR).")
 		}
-	} else {
-		// Already logged in, just connect
-		if err := client.Connect(); err != nil {
-			logger.Errorf("Failed to connect: %v", err)
-			return
-		}
-		fmt.Println("\n✓ Connected to WhatsApp!")
 	}
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
 	signal.Notify(exitChan, syscall.SIGINT, syscall.SIGTERM)
 
-	fmt.Printf("REST server is running on 127.0.0.1:%d (version %s). Press Ctrl+C to disconnect and exit.\n", boundPort, bridgeVersion)
+	fmt.Printf("REST server is running on 127.0.0.1:%d (version %s, sessions=%d). Press Ctrl+C to disconnect and exit.\n", boundPort, bridgeVersion, sessionMgr.Count())
 
 	// Wait for termination signal or authenticated local shutdown request (used by auto-updater)
 	select {
@@ -1456,8 +1372,7 @@ func main() {
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	fmt.Println("Disconnecting...")
-	client.Disconnect()
+	fmt.Println("Disconnecting all sessions...")
 }
 
 // GetChatName determines the appropriate name for a chat based on JID and other info

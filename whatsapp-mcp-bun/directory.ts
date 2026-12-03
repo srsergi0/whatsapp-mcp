@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { bridge, storeDir as defaultStoreDir } from './bridge';
 import { localShort } from './compact';
 import { bareJid, fold, readContactDirectory } from './contacts';
+import { resolveSessionStoreDir } from './sessions';
 
 const JOINED_GROUPS_TTL_MS = 60_000;
 const SHORT_ID_MIN_LEN = 8;
@@ -49,18 +50,19 @@ export type SearchContactsInput = {
 
 export type DirectoryDeps = {
   storeDir?: string;
+  session?: string;
   fetchJoinedGroups?: () => Promise<RawJoinedGroup[]>;
   now?: () => number;
 };
 
 const knownGroupJids = new Set<string>();
 const knownContactJids = new Set<string>();
-let joinedGroupsCache: { fetchedAt: number; groups: RawJoinedGroup[] } | null = null;
+const joinedGroupsCacheByDir = new Map<string, { fetchedAt: number; groups: RawJoinedGroup[] }>();
 
 export function clearDirectoryCache() {
   knownGroupJids.clear();
   knownContactJids.clear();
-  joinedGroupsCache = null;
+  joinedGroupsCacheByDir.clear();
 }
 
 export function rememberGroupJids(jids: Iterable<string>) {
@@ -89,11 +91,11 @@ function normalizeRawGroup(item: unknown): RawJoinedGroup | null {
   };
 }
 
-export function cacheJoinedGroups(items: unknown, now = Date.now()): RawJoinedGroup[] {
+export function cacheJoinedGroups(items: unknown, now = Date.now(), dir = defaultStoreDir): RawJoinedGroup[] {
   const list = Array.isArray(items)
     ? items.map(normalizeRawGroup).filter((g): g is RawJoinedGroup => g !== null)
     : [];
-  joinedGroupsCache = { fetchedAt: now, groups: list };
+  joinedGroupsCacheByDir.set(dir, { fetchedAt: now, groups: list });
   rememberGroupJids(list.map(g => g.jid));
   return list;
 }
@@ -338,9 +340,12 @@ function formatFooter(offset: number, shown: number, total: number): string | nu
   return nextOffset !== undefined ? `${range} · next_offset=${nextOffset}` : range;
 }
 
-async function defaultFetchJoinedGroups(): Promise<RawJoinedGroup[]> {
-  const result = await bridge('action', { action: 'get_joined_groups', params: {} });
-  return cacheJoinedGroups(result.data);
+async function defaultFetchJoinedGroups(session?: string, dir = defaultStoreDir): Promise<RawJoinedGroup[]> {
+  const payload = session
+    ? { session, action: 'get_joined_groups', params: {} }
+    : { action: 'get_joined_groups', params: {} };
+  const result = await bridge('action', payload);
+  return cacheJoinedGroups(result.data, Date.now(), dir);
 }
 
 type GroupEntry = {
@@ -433,7 +438,7 @@ export function formatJoinedGroups(
   detail: boolean,
   dir = defaultStoreDir,
 ) {
-  const groups = cacheJoinedGroups(rawData);
+  const groups = cacheJoinedGroups(rawData, Date.now(), dir);
   const activity = readLocalActivity(dir);
   const entries: GroupEntry[] = groups.map(group => {
     const local = activity.get(group.jid);
@@ -469,7 +474,7 @@ export function formatJoinedGroups(
 export async function searchGroups(input: SearchGroupsInput, deps: DirectoryDeps = {}) {
   const dir = deps.storeDir ?? defaultStoreDir;
   const now = deps.now ?? Date.now;
-  const fetcher = deps.fetchJoinedGroups ?? defaultFetchJoinedGroups;
+  const fetcher = deps.fetchJoinedGroups ?? (() => defaultFetchJoinedGroups(deps.session, dir));
   const query = input.query?.trim() ?? '';
   const limit = Math.min(50, Math.max(1, input.limit ?? 10));
   const offset = Math.max(0, input.offset ?? 0);
@@ -502,8 +507,9 @@ export async function searchGroups(input: SearchGroupsInput, deps: DirectoryDeps
     }
   };
 
-  const cacheWarm = joinedGroupsCache && (now() - joinedGroupsCache.fetchedAt) < JOINED_GROUPS_TTL_MS;
-  if (cacheWarm) mergeRemote(joinedGroupsCache!.groups);
+  const cached = joinedGroupsCacheByDir.get(dir);
+  const cacheWarm = Boolean(cached && (now() - cached.fetchedAt) < JOINED_GROUPS_TTL_MS);
+  if (cacheWarm) mergeRemote(cached!.groups);
 
   const localSnapshot = rankAndSliceGroups([...byJid.values()], query, limit, offset);
   const needsRemote = !cacheWarm && (includeAll || byJid.size === 0 || (query.length > 0 && localSnapshot.total === 0));
@@ -511,7 +517,7 @@ export async function searchGroups(input: SearchGroupsInput, deps: DirectoryDeps
   if (needsRemote) {
     try {
       const remote = await fetcher();
-      cacheJoinedGroups(remote, now());
+      cacheJoinedGroups(remote, now(), dir);
       mergeRemote(remote);
     } catch {
       // Bridge offline: fall back gracefully to local messages.db groups
@@ -554,8 +560,9 @@ function collectLocalGroups(dir: string): GroupEntry[] {
     const name = info.name && info.name !== jid ? info.name : '';
     byJid.set(jid, { jid, name, lastActive: info.lastActive, lastReply: info.lastReply });
   }
-  if (joinedGroupsCache) {
-    for (const group of joinedGroupsCache.groups) {
+  const cached = joinedGroupsCacheByDir.get(dir);
+  if (cached) {
+    for (const group of cached.groups) {
       const existing = byJid.get(group.jid);
       if (existing) {
         if (group.name) existing.name = group.name;
@@ -722,12 +729,13 @@ export async function resolveTargetRefAsync(
   const dir = deps.storeDir ?? defaultStoreDir;
   const now = deps.now ?? Date.now;
   const refreshRemoteGroups = async () => {
-    const cacheWarm = joinedGroupsCache && (now() - joinedGroupsCache.fetchedAt) < JOINED_GROUPS_TTL_MS;
+    const cached = joinedGroupsCacheByDir.get(dir);
+    const cacheWarm = Boolean(cached && (now() - cached.fetchedAt) < JOINED_GROUPS_TTL_MS);
     if (cacheWarm) return false;
-    const fetcher = deps.fetchJoinedGroups ?? defaultFetchJoinedGroups;
+    const fetcher = deps.fetchJoinedGroups ?? (() => defaultFetchJoinedGroups(deps.session, dir));
     try {
       const remote = await fetcher();
-      cacheJoinedGroups(remote, now());
+      cacheJoinedGroups(remote, now(), dir);
       return true;
     } catch {
       return false;
@@ -813,8 +821,12 @@ export function createDirectoryTools() {
         offset: z.number().int().min(0).default(0),
         include_all: z.boolean().default(false).describe('Also merge inactive joined groups from WhatsApp.'),
         format: z.enum(['compact', 'json']).default('compact'),
+        session: z.string().trim().min(1).optional().describe('Optional WhatsApp session name (defaults to active default session).'),
       }),
-      run: (input: SearchGroupsInput) => searchGroups(input),
+      run: (input: SearchGroupsInput & { session?: string }) => {
+        const resolved = resolveSessionStoreDir(input.session);
+        return searchGroups(input, { storeDir: resolved.dir, session: resolved.session });
+      },
     },
     search_contacts: {
       description: 'Search/list WhatsApp contacts prioritized by recent activity. Returns compact name + phone/#c ID.',
@@ -823,8 +835,12 @@ export function createDirectoryTools() {
         limit: z.number().int().min(1).max(50).default(10),
         offset: z.number().int().min(0).default(0),
         format: z.enum(['compact', 'json']).default('compact'),
+        session: z.string().trim().min(1).optional().describe('Optional WhatsApp session name (defaults to active default session).'),
       }),
-      run: (input: SearchContactsInput) => searchContacts(input),
+      run: (input: SearchContactsInput & { session?: string }) => {
+        const resolved = resolveSessionStoreDir(input.session);
+        return searchContacts(input, { storeDir: resolved.dir });
+      },
     },
   };
 }
