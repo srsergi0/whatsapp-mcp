@@ -23,7 +23,7 @@ Depois, abra uma nova conversa no seu agente, informe seu número internacional 
 
 - **Modo HTTP:** `cd whatsapp-mcp-bun && bun run start:http` e cole `http://127.0.0.1:3939/mcp` em Orca ("Adicionar um app por URL"), com o cabeçalho `Authorization: Bearer <token>` de `whatsapp-bridge/store/mcp-token`. Porta: `WHATSAPP_MCP_PORT`.
 - **Webhook opcional:** `WEBHOOK_URL` recebe por `POST` (JSON) cada mensagem nova recebida.
-- **Acordar um bot de Orca:** `ORCA_NOTIFY_BOT=<bot>` e `ORCA_NOTIFY_CHAT_ID=<id>` (de `orca bot chats`) agrupam as mensagens novas a cada `ORCA_NOTIFY_INTERVAL_SEC` segundos (60) num `orca orchestration send`. `ORCA_NOTIFY_CHATS` limita os chats. Também são lidas de `whatsapp-mcp-bun/.env.local`. Detalhes no [README em espanhol](README.md#modo-http-orca-u-otra-app-por-url).
+- **Acordar um bot de Orca:** `ORCA_NOTIFY_BOT=<bot>` e `ORCA_NOTIFY_CHAT_ID=<id>` (de `orca bot chats`) agrupam as mensagens novas a cada `ORCA_NOTIFY_INTERVAL_SEC` segundos (60) num `orca orchestration send`. `ORCA_NOTIFY_CHATS` limita os chats e `ORCA_NOTIFY_SESSIONS` (nomes de sessão separados por vírgulas) limita as contas; sem ela, todas avisam. Também são lidas de `whatsapp-mcp-bun/.env.local`. Detalhes no [README em espanhol](README.md#modo-http-orca-u-otra-app-por-url).
 - **Integrar num bot de Orca passo a passo:** [skills/orca-integration/SKILL.md](skills/orca-integration/SKILL.md) (um agente pode seguir sozinho se você disser "integra WhatsApp en este bot").
 
 [Guia completo e compilação manual](docs/INSTALL.md) · [Licença](LICENSE)
