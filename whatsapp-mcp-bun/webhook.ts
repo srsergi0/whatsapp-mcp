@@ -107,41 +107,59 @@ function sessionDirs(): [string, string][] {
     .map(([name, s]) => [name, !s.dir || s.dir === '.' ? storeDir : join(storeDir, s.dir)]);
 }
 
+function maxRowid(db: Database) {
+  return db.query<{ m: number | null }, []>('SELECT MAX(rowid) AS m FROM messages').get()?.m ?? 0;
+}
+
+function incomingAfter(db: Database, rowid: number) {
+  return db.query<Row, [number]>(`
+    SELECT m.rowid, m.id, m.chat_jid, m.sender, m.content, m.timestamp, m.media_type, c.name AS chat_name
+    FROM messages m LEFT JOIN chats c ON c.jid = m.chat_jid
+    WHERE m.rowid > ? AND m.is_from_me = 0 ORDER BY m.rowid
+  `).all(rowid);
+}
+
+type Marks = Record<string, number>;
+
+export function readMarks(path: string): Marks {
+  try { return JSON.parse(readFileSync(path, 'utf8')) as Marks; } catch { return {}; }
+}
+
+// Collects incoming rows past each dir's mark and advances the marks; a dir without a mark starts at its newest row.
+export function collectSince(dirs: [string, string][], marks: Marks, keep: (session: string, p: Payload) => boolean, now = Date.now()): Payload[] {
+  const items: Payload[] = [];
+  for (const [session, dir] of dirs) {
+    const path = join(dir, 'messages.db');
+    if (!existsSync(path)) continue;
+    const db = new Database(path, { readonly: true });
+    let rows: Row[];
+    try {
+      if (marks[dir] === undefined) { marks[dir] = maxRowid(db); continue; }
+      rows = incomingAfter(db, marks[dir]);
+    } finally {
+      db.close();
+    }
+    if (!rows.length) continue;
+    marks[dir] = rows[rows.length - 1].rowid;
+    const contacts = readContacts(dir);
+    for (const row of rows) {
+      if (now - new Date(row.timestamp).getTime() > MAX_AGE_MS) continue;
+      const payload = buildWebhookPayload(row, undefined, session);
+      payload.sender_name = contacts.name(payload.sender) ?? '';
+      if (keep(session, payload) && items.length < 500) items.push(payload);
+    }
+  }
+  return items;
+}
+
 // Polls each session's messages.db for new incoming rows; POSTs them to WEBHOOK_URL
 // and/or batches them into an `orca orchestration send` to bot ORCA_NOTIFY_BOT.
 export function startWebhook() {
   loadLocalEnv();
   const url = process.env.WEBHOOK_URL;
   const bot = process.env.ORCA_NOTIFY_BOT;
-  if (!url && !bot) return;
-  const wantChat = chatFilter();
-  const wantSession = sessionFilter();
-  const pending: Payload[] = [];
-  if (bot) {
-    const lockPath = join(storeDir, 'orca-notify.lock');
-    const intervalSec = Number(process.env.ORCA_NOTIFY_INTERVAL_SEC) || 60;
-    const chatId = process.env.ORCA_NOTIFY_CHAT_ID || undefined;
-    let flushing = false;
-    let backoffUntil = 0;
-    const flush = setInterval(() => {
-      if (flushing || !pending.length) return;
-      const items = pending.splice(0);
-      // another MCP process notifies (or ours just failed); drop ours
-      if (Date.now() < backoffUntil || !acquireLock(lockPath)) return;
-      flushing = true;
-      sendToOrca(bot, chatId, items)
-        .catch(error => { console.error(`Orca notify failed: ${error instanceof Error ? error.message : error}`); return false; })
-        .then(ok => {
-          if (ok) return;
-          // Hand the lock to another MCP process (e.g. one not running inside the target chat).
-          releaseLock(lockPath);
-          backoffUntil = Date.now() + 5 * intervalSec * 1000;
-        })
-        .finally(() => { flushing = false; });
-    }, intervalSec * 1000);
-    flush.unref();
-    console.error(`Orca notify enabled for bot ${bot} every ${intervalSec}s`);
-  }
+  if (bot) startOrcaNotify(bot);
+  if (!url) return;
   const lastRowid = new Map<string, number>();
   const sent = new Set<string>(); // INSERT OR REPLACE gives edited rows a new rowid
   const tick = async () => {
@@ -152,14 +170,10 @@ export function startWebhook() {
       let rows: Row[];
       try {
         if (!lastRowid.has(dir)) {
-          lastRowid.set(dir, db.query<{ m: number | null }, []>('SELECT MAX(rowid) AS m FROM messages').get()?.m ?? 0);
+          lastRowid.set(dir, maxRowid(db));
           continue;
         }
-        rows = db.query<Row, [number]>(`
-          SELECT m.rowid, m.id, m.chat_jid, m.sender, m.content, m.timestamp, m.media_type, c.name AS chat_name
-          FROM messages m LEFT JOIN chats c ON c.jid = m.chat_jid
-          WHERE m.rowid > ? AND m.is_from_me = 0 ORDER BY m.rowid
-        `).all(lastRowid.get(dir)!);
+        rows = incomingAfter(db, lastRowid.get(dir)!);
       } finally {
         db.close();
       }
@@ -173,8 +187,6 @@ export function startWebhook() {
         if (sent.size > 10_000) sent.delete(sent.values().next().value!);
         const payload = buildWebhookPayload(row, undefined, session);
         payload.sender_name = contacts.name(payload.sender) ?? '';
-        if (bot && wantSession(session) && wantChat(payload) && pending.length < 500) pending.push(payload);
-        if (!url) continue;
         // Never log the URL: it may embed a secret.
         await fetch(url, {
           method: 'POST',
@@ -193,5 +205,45 @@ export function startWebhook() {
       .finally(() => { running = false; });
   }, POLL_MS);
   timer.unref();
-  if (url) console.error('Webhook enabled for new incoming messages');
+  console.error('Webhook enabled for new incoming messages');
+}
+
+// Only the lock holder reads and sends. Progress lives in a shared marks file, so whichever
+// MCP process takes the lock next resumes where the last successful send stopped.
+function startOrcaNotify(bot: string) {
+  const lockPath = join(storeDir, 'orca-notify.lock');
+  const marksPath = join(storeDir, 'orca-notify-state.json');
+  const intervalSec = Number(process.env.ORCA_NOTIFY_INTERVAL_SEC) || 60;
+  const chatId = process.env.ORCA_NOTIFY_CHAT_ID || undefined;
+  // Orca refuses a send into the chat it comes from, so an MCP running inside the target chat never notifies.
+  if (chatId && chatId.toLowerCase() === (process.env.ORCA_AGENT_SESSION_ID ?? '').toLowerCase()) {
+    console.error('Orca notify skipped: this MCP runs inside ORCA_NOTIFY_CHAT_ID; an MCP in another chat must send');
+    return;
+  }
+  const wantChat = chatFilter();
+  const wantSession = sessionFilter();
+  const keep = (session: string, p: Payload) => wantSession(session) && wantChat(p);
+  let flushing = false;
+  let backoffUntil = 0;
+  const flush = setInterval(() => {
+    if (flushing || Date.now() < backoffUntil || !acquireLock(lockPath)) return;
+    flushing = true;
+    (async () => {
+      const marks = readMarks(marksPath);
+      const items = collectSince(sessionDirs(), marks, keep);
+      if (items.length && !await sendToOrca(bot, chatId, items)) return false;
+      writeFileSync(marksPath, JSON.stringify(marks));
+      return true;
+    })()
+      .catch(error => { console.error(`Orca notify failed: ${error instanceof Error ? error.message : error}`); return false; })
+      .then(ok => {
+        if (ok) return;
+        // Marks stay put, so the next lock holder resends these messages.
+        releaseLock(lockPath);
+        backoffUntil = Date.now() + 5 * intervalSec * 1000;
+      })
+      .finally(() => { flushing = false; });
+  }, intervalSec * 1000);
+  flush.unref();
+  console.error(`Orca notify enabled for bot ${bot} every ${intervalSec}s`);
 }
