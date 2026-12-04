@@ -74,11 +74,16 @@ export function acquireLock(path: string, pid = process.pid): boolean {
   return false;
 }
 
-async function sendToOrca(bot: string, items: Payload[]) {
+export function releaseLock(path: string, pid = process.pid) {
+  try { if (readFileSync(path, 'utf8') === String(pid)) unlinkSync(path); } catch {}
+}
+
+// Returns false on failure, e.g. Orca refuses a send from the very chat it targets.
+async function sendToOrca(bot: string, chatId: string | undefined, items: Payload[]): Promise<boolean> {
   const orca = Bun.which('orca');
-  if (!orca) return console.error('Orca notify skipped: orca not found on PATH');
-  const proc = Bun.spawn([orca, 'orchestration', 'send', '--to', `bot:${bot}`, '--type', 'handoff',
-    '--subject', `WhatsApp: ${items.length} mensajes nuevos`, '--body-file', '-'], {
+  if (!orca) { console.error('Orca notify skipped: orca not found on PATH'); return false; }
+  const proc = Bun.spawn([orca, 'orchestration', 'send', '--to', `bot:${bot}`, ...(chatId ? ['--chat', chatId] : []),
+    '--type', 'handoff', '--subject', `WhatsApp: ${items.length} mensajes nuevos`, '--body-file', '-'], {
     stdin: new TextEncoder().encode(buildOrcaBody(items)),
     stdout: 'pipe', // never inherit: our stdout is the MCP stdio channel
     stderr: 'pipe',
@@ -87,6 +92,7 @@ async function sendToOrca(bot: string, items: Payload[]) {
   const [code, err] = await Promise.all([proc.exited, new Response(proc.stderr).text(), new Response(proc.stdout).text()]);
   clearTimeout(timer);
   if (code !== 0) console.error(`Orca notify failed (exit ${code}): ${err.trim().slice(0, 300)}`);
+  return code === 0;
 }
 
 function sessionDirs(): string[] {
@@ -106,13 +112,23 @@ export function startWebhook() {
   if (bot) {
     const lockPath = join(storeDir, 'orca-notify.lock');
     const intervalSec = Number(process.env.ORCA_NOTIFY_INTERVAL_SEC) || 60;
+    const chatId = process.env.ORCA_NOTIFY_CHAT_ID || undefined;
     let flushing = false;
+    let backoffUntil = 0;
     const flush = setInterval(() => {
       if (flushing || !pending.length) return;
       const items = pending.splice(0);
-      if (!acquireLock(lockPath)) return; // another MCP process notifies; drop ours
+      // another MCP process notifies (or ours just failed); drop ours
+      if (Date.now() < backoffUntil || !acquireLock(lockPath)) return;
       flushing = true;
-      sendToOrca(bot, items).catch(error => console.error(`Orca notify failed: ${error instanceof Error ? error.message : error}`))
+      sendToOrca(bot, chatId, items)
+        .catch(error => { console.error(`Orca notify failed: ${error instanceof Error ? error.message : error}`); return false; })
+        .then(ok => {
+          if (ok) return;
+          // Hand the lock to another MCP process (e.g. one not running inside the target chat).
+          releaseLock(lockPath);
+          backoffUntil = Date.now() + 5 * intervalSec * 1000;
+        })
         .finally(() => { flushing = false; });
     }, intervalSec * 1000);
     flush.unref();

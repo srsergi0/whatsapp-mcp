@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { acquireLock, buildOrcaBody, buildWebhookPayload, chatFilter, loadLocalEnv } from './webhook';
+import { acquireLock, releaseLock, buildOrcaBody, buildWebhookPayload, chatFilter, loadLocalEnv } from './webhook';
 
 test('buildWebhookPayload maps a messages.db row to the webhook JSON', () => {
   const row = {
@@ -49,6 +49,10 @@ test('acquireLock: one holder at a time, stale lock is taken over', () => {
     writeFileSync(path, '999999002'); // dead PID
     expect(acquireLock(path)).toBe(true);
     expect(readFileSync(path, 'utf8')).toBe(String(process.pid));
+    releaseLock(path, 999_999_001); // not ours: kept
+    expect(acquireLock(path, 999_999_001)).toBe(false);
+    releaseLock(path); // ours: released, another process takes over
+    expect(acquireLock(path, 999_999_001)).toBe(true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
