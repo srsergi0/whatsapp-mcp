@@ -43,12 +43,12 @@ cd whatsapp-mcp-bun && bun run start:http   # equivale a: bun index.ts --http
 **Webhook opcional de mensajes entrantes:** define `WEBHOOK_URL` y cada mensaje nuevo recibido (no los tuyos ni el historial antiguo) se envía por `POST` como JSON:
 
 ```json
-{"chat_jid":"…@s.whatsapp.net","chat_name":"Ana","sender":"…@s.whatsapp.net","sender_name":"Ana","timestamp":"2026-12-04T14:08:22.125Z","text":"hola","is_group":false,"message_id":"3EB0…"}
+{"chat_jid":"…@s.whatsapp.net","chat_name":"Ana","sender":"…@s.whatsapp.net","sender_name":"Ana","timestamp":"2026-12-04T14:08:22.125Z","text":"hola","is_group":false,"message_id":"3EB0…","session":"default"}
 ```
 
 Sin `WEBHOOK_URL` queda desactivado. La URL nunca se escribe en los logs. Actívalo en un solo proceso (p. ej. el de `--http`): cada proceso MCP con `WEBHOOK_URL` envía su propia copia.
 
-**Despertar un bot de Orca (local, sin webhook):** define `ORCA_NOTIFY_BOT=Tito` y cada `ORCA_NOTIFY_INTERVAL_SEC` segundos (60 por defecto) los mensajes entrantes nuevos se agrupan en un `orca orchestration send --to bot:Tito --type handoff`. `ORCA_NOTIFY_CHAT_ID` (de `orca bot chats`) lo envía a ese chat del bot en vez de su Home Chat; Orca rechaza enviar desde el mismo chat destino, así que si un envío falla el proceso suelta el lock y otro MCP toma el relevo. `ORCA_NOTIFY_CHATS` (JIDs o nombres separados por comas) limita los chats. Como Orca arranca el MCP sin variables de entorno, también se leen de `whatsapp-mcp-bun/.env.local` (ignorado por git). Solo un proceso MCP notifica (lock `orca-notify.lock` en el store), y solo mientras alguna sesión de Orca mantenga vivo el MCP.
+**Despertar un bot de Orca (local, sin webhook):** define `ORCA_NOTIFY_BOT=Tito` y cada `ORCA_NOTIFY_INTERVAL_SEC` segundos (60 por defecto) los mensajes entrantes nuevos se agrupan en un `orca orchestration send --to bot:Tito --type handoff`. `ORCA_NOTIFY_CHAT_ID` (de `orca bot chats`) lo envía a ese chat del bot en vez de su Home Chat; Orca rechaza enviar desde el mismo chat destino, así que si un envío falla el proceso suelta el lock y otro MCP toma el relevo. `ORCA_NOTIFY_CHATS` (JIDs o nombres separados por comas) limita los chats y `ORCA_NOTIFY_SESSIONS` (nombres de sesión separados por comas, p. ej. `empresa`) limita las cuentas; sin ella avisan todas. Cada mensaje del aviso indica su `session=<nombre>` para pasarla a las herramientas. Como Orca arranca el MCP sin variables de entorno, también se leen de `whatsapp-mcp-bun/.env.local` (ignorado por git). Solo un proceso MCP notifica (lock `orca-notify.lock` en el store), y solo mientras alguna sesión de Orca mantenga vivo el MCP.
 
 **Integrarlo en un bot de Orca paso a paso:** [skills/orca-integration/SKILL.md](skills/orca-integration/SKILL.md) (un agente puede seguirlo solo si le dices "integra WhatsApp en este bot").
 

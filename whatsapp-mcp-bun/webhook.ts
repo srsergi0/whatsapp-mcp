@@ -10,7 +10,7 @@ const MAX_AGE_MS = 10 * 60 * 1000; // skip history-sync backfill of old messages
 
 type Row = { rowid: number; id: string; chat_jid: string; sender: string | null; content: string | null; timestamp: string; media_type: string | null; chat_name: string | null };
 
-export function buildWebhookPayload(row: Row, senderName?: string) {
+export function buildWebhookPayload(row: Row, senderName?: string, session = '') {
   const sender = row.sender && !row.sender.includes('@') ? `${row.sender}@s.whatsapp.net` : (row.sender ?? '');
   return {
     chat_jid: row.chat_jid,
@@ -21,6 +21,7 @@ export function buildWebhookPayload(row: Row, senderName?: string) {
     text: row.content || (row.media_type ? `[${row.media_type}]` : ''),
     is_group: row.chat_jid.endsWith('@g.us'),
     message_id: row.id,
+    session,
   };
 }
 
@@ -42,13 +43,19 @@ export function buildOrcaBody(items: Payload[]): string {
     const who = p.sender_name || p.sender.split('@')[0];
     const where = p.is_group ? `${p.chat_name || p.chat_jid} / ${who}` : (p.chat_name || who);
     const text = p.text.length > 500 ? `${p.text.slice(0, 500)}…` : p.text;
-    return `[${time}] ${where}: ${text} (${p.chat_jid})`;
+    return `[${time}] ${where}: ${text} (${p.chat_jid}${p.session ? `, session=${p.session}` : ''})`;
   }).join('\n');
 }
 
 export function chatFilter(spec = process.env.ORCA_NOTIFY_CHATS) {
   const wanted = new Set((spec ?? '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
   return (p: Payload) => !wanted.size || wanted.has(p.chat_jid.toLowerCase()) || wanted.has(p.chat_name.toLowerCase());
+}
+
+// ORCA_NOTIFY_SESSIONS: session names (sessions.json) whose messages may wake the bot; empty means all.
+export function sessionFilter(spec = process.env.ORCA_NOTIFY_SESSIONS) {
+  const wanted = new Set((spec ?? '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
+  return (session: string) => !wanted.size || wanted.has(session.toLowerCase());
 }
 
 function pidAlive(pid: number) {
@@ -95,9 +102,9 @@ async function sendToOrca(bot: string, chatId: string | undefined, items: Payloa
   return code === 0;
 }
 
-function sessionDirs(): string[] {
-  return Object.values(readSessionsRegistry().sessions)
-    .map(s => !s.dir || s.dir === '.' ? storeDir : join(storeDir, s.dir));
+function sessionDirs(): [string, string][] {
+  return Object.entries(readSessionsRegistry().sessions)
+    .map(([name, s]) => [name, !s.dir || s.dir === '.' ? storeDir : join(storeDir, s.dir)]);
 }
 
 // Polls each session's messages.db for new incoming rows; POSTs them to WEBHOOK_URL
@@ -108,6 +115,7 @@ export function startWebhook() {
   const bot = process.env.ORCA_NOTIFY_BOT;
   if (!url && !bot) return;
   const wantChat = chatFilter();
+  const wantSession = sessionFilter();
   const pending: Payload[] = [];
   if (bot) {
     const lockPath = join(storeDir, 'orca-notify.lock');
@@ -137,7 +145,7 @@ export function startWebhook() {
   const lastRowid = new Map<string, number>();
   const sent = new Set<string>(); // INSERT OR REPLACE gives edited rows a new rowid
   const tick = async () => {
-    for (const dir of sessionDirs()) {
+    for (const [session, dir] of sessionDirs()) {
       const path = join(dir, 'messages.db');
       if (!existsSync(path)) continue;
       const db = new Database(path, { readonly: true });
@@ -163,9 +171,9 @@ export function startWebhook() {
         if (sent.has(key) || Date.now() - new Date(row.timestamp).getTime() > MAX_AGE_MS) continue;
         sent.add(key);
         if (sent.size > 10_000) sent.delete(sent.values().next().value!);
-        const payload = buildWebhookPayload(row);
+        const payload = buildWebhookPayload(row, undefined, session);
         payload.sender_name = contacts.name(payload.sender) ?? '';
-        if (bot && wantChat(payload) && pending.length < 500) pending.push(payload);
+        if (bot && wantSession(session) && wantChat(payload) && pending.length < 500) pending.push(payload);
         if (!url) continue;
         // Never log the URL: it may embed a secret.
         await fetch(url, {
