@@ -2,7 +2,8 @@ import { expect, test } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { acquireLock, releaseLock, buildOrcaBody, buildWebhookPayload, chatFilter, loadLocalEnv, sessionFilter } from './webhook';
+import { Database } from 'bun:sqlite';
+import { acquireLock, releaseLock, buildOrcaBody, buildWebhookPayload, chatFilter, collectSince, loadLocalEnv, readMarks, sessionFilter } from './webhook';
 
 test('buildWebhookPayload maps a messages.db row to the webhook JSON', () => {
   const row = {
@@ -75,6 +76,32 @@ test('loadLocalEnv sets only unset keys', () => {
     expect(process.env.ORCA_TEST_B).toBe('preset');
   } finally {
     delete process.env.ORCA_TEST_A; delete process.env.ORCA_TEST_B;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('collectSince starts at the newest row, then returns only new incoming rows and advances marks', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-marks-'));
+  const db = new Database(join(dir, 'messages.db'));
+  db.run('CREATE TABLE messages (id TEXT, chat_jid TEXT, sender TEXT, content TEXT, timestamp TEXT, media_type TEXT, is_from_me INTEGER)');
+  db.run('CREATE TABLE chats (jid TEXT, name TEXT)');
+  const add = (id: string, fromMe = 0, ts = new Date().toISOString()) =>
+    db.run('INSERT INTO messages VALUES (?, ?, ?, ?, ?, NULL, ?)', [id, '51@s.whatsapp.net', '51', id, ts, fromMe]);
+  try {
+    add('old');
+    const marks = readMarks(join(dir, 'missing.json'));
+    const all = () => true;
+    expect(collectSince([['empresa', dir]], marks, all)).toEqual([]); // first sight: no backfill
+    expect(marks[dir]).toBe(1);
+    add('mine', 1); add('stale', 0, '2020-01-01T00:00:00Z'); add('new');
+    const items = collectSince([['empresa', dir]], marks, all);
+    expect(items.map(p => [p.message_id, p.session])).toEqual([['new', 'empresa']]);
+    expect(marks[dir]).toBe(4);
+    // a failed send keeps the old marks, so the next holder gets the same rows again
+    expect(collectSince([['empresa', dir]], { [dir]: 1 }, all).map(p => p.message_id)).toEqual(['new']);
+    expect(collectSince([['empresa', dir]], { [dir]: 1 }, s => s !== 'empresa')).toEqual([]);
+  } finally {
+    db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
