@@ -11,6 +11,7 @@ import { findActions, type Action } from './action-help';
 import { actionOutput } from './action-output';
 import { startHttpServer } from './http';
 import { clearSessionsRegistryCache, resolveSessionStoreDir } from './sessions';
+import { startWebhook } from './webhook';
 import { performUpdate, readInstalledVersion, readUpdateState, scheduleAutoUpdate } from './updater';
 
 function createMcpServer() {
@@ -342,6 +343,7 @@ function createMcpServer() {
 }
 
 scheduleAutoUpdate();
+startWebhook();
 
 if (process.argv.includes('--http')) {
   startHttpServer(createMcpServer);

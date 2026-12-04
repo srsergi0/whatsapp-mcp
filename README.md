@@ -28,4 +28,24 @@ Instrucciones para el agente (2 pasos):
    *(Si el usuario pidió reemplazar una instalación anterior llamada `whatsapp`, define `WHATSAPP_MCP_NAME=whatsapp` antes de ejecutar el comando.)*
 2. **Vincula por pairing code y verifica:** abre un chat nuevo (si el cliente no recarga MCPs en caliente), pide al usuario su número de WhatsApp en formato internacional (ej. `519XXXXXXXX`) y llama a `session_pair(phone="519XXXXXXXX")` para generar un **código numérico de 8 dígitos** que el usuario ingresa en **WhatsApp → Dispositivos vinculados → Vincular un dispositivo → Vincular con el número de teléfono**. *(Prioriza siempre el código numérico; usa `session_pair(method="qr")` solo si el usuario pide QR explícitamente.)* Después confirma que `session_status` devuelva `connected: true` y `logged_in: true`.
 
+## Modo HTTP (Orca u otra app por URL)
+
+Arranca el servidor MCP Streamable HTTP (solo escucha en `127.0.0.1`) desde la carpeta del repositorio:
+
+```sh
+cd whatsapp-mcp-bun && bun run start:http   # equivale a: bun index.ts --http
+```
+
+- **URL para pegar en Orca ("Agregar una app por URL"):** `http://127.0.0.1:3939/mcp` (también vale `http://localhost:3939/mcp`). Cambia el puerto con `WHATSAPP_MCP_PORT` (no uses `8080`: es el puerto por defecto del puente).
+- **Autenticación:** cada petición necesita la cabecera `Authorization: Bearer <token>`, con el token de `whatsapp-bridge/store/mcp-token` (se crea en el primer arranque). Sin ella responde `401`.
+- Sin `--http` el MCP sigue funcionando por stdio como siempre.
+
+**Webhook opcional de mensajes entrantes:** define `WEBHOOK_URL` y cada mensaje nuevo recibido (no los tuyos ni el historial antiguo) se envía por `POST` como JSON:
+
+```json
+{"chat_jid":"…@s.whatsapp.net","chat_name":"Ana","sender":"…@s.whatsapp.net","sender_name":"Ana","timestamp":"2026-12-04T14:08:22.125Z","text":"hola","is_group":false,"message_id":"3EB0…"}
+```
+
+Sin `WEBHOOK_URL` queda desactivado. La URL nunca se escribe en los logs. Actívalo en un solo proceso (p. ej. el de `--http`): cada proceso MCP con `WEBHOOK_URL` envía su propia copia.
+
 [Guía completa, opciones avanzadas y compilación manual](docs/INSTALL.md) · [Herramientas](docs/FUNCTIONS.md) · [Licencia](LICENSE)

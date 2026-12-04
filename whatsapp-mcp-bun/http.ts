@@ -41,6 +41,7 @@ export function startHttpServer(createMcpServer: () => McpServer) {
   const token = loadToken();
   const sessions = new Map<string, Session>();
   const host = `127.0.0.1:${port}`;
+  const hosts = new Set([host, `localhost:${port}`]);
   const http = Bun.serve({
     hostname: '127.0.0.1',
     port,
@@ -48,7 +49,7 @@ export function startHttpServer(createMcpServer: () => McpServer) {
     maxRequestBodySize: MAX_BODY,
     async fetch(request) {
       if (new URL(request.url).pathname !== '/mcp') return new Response('Not found', { status: 404 });
-      if (request.headers.get('host') !== host || request.headers.has('origin')) {
+      if (!hosts.has(request.headers.get('host') ?? '') || request.headers.has('origin')) {
         return new Response('Forbidden', { status: 403 });
       }
       const supplied = Buffer.from(request.headers.get('authorization') ?? '');
