@@ -48,4 +48,6 @@ cd whatsapp-mcp-bun && bun run start:http   # equivale a: bun index.ts --http
 
 Sin `WEBHOOK_URL` queda desactivado. La URL nunca se escribe en los logs. Actívalo en un solo proceso (p. ej. el de `--http`): cada proceso MCP con `WEBHOOK_URL` envía su propia copia.
 
+**Despertar un bot de Orca (local, sin webhook):** define `ORCA_NOTIFY_BOT=Tito` y cada `ORCA_NOTIFY_INTERVAL_SEC` segundos (60 por defecto) los mensajes entrantes nuevos se agrupan en un `orca orchestration send --to bot:Tito --type handoff`. `ORCA_NOTIFY_CHATS` (JIDs o nombres separados por comas) limita los chats. Como Orca arranca el MCP sin variables de entorno, también se leen de `whatsapp-mcp-bun/.env.local` (ignorado por git). Solo un proceso MCP notifica (lock `orca-notify.lock` en el store), y solo mientras alguna sesión de Orca mantenga vivo el MCP.
+
 [Guía completa, opciones avanzadas y compilación manual](docs/INSTALL.md) · [Herramientas](docs/FUNCTIONS.md) · [Licencia](LICENSE)

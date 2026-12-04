@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { storeDir } from './bridge';
 import { readContacts } from './contacts';
@@ -24,14 +24,100 @@ export function buildWebhookPayload(row: Row, senderName?: string) {
   };
 }
 
+// Orca starts the MCP with no env, so settings can also live in .env.local next to index.ts.
+export function loadLocalEnv(path = join(import.meta.dir, '.env.local')) {
+  if (!existsSync(path)) return;
+  for (const line of readFileSync(path, 'utf8').split(/\r?\n/)) {
+    const m = line.match(/^\s*([A-Z_][A-Z0-9_]*)\s*=\s*(.*?)\s*$/);
+    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2].replace(/^(['"])(.*)\1$/, '$2');
+  }
+}
+
+type Payload = ReturnType<typeof buildWebhookPayload>;
+
+export function buildOrcaBody(items: Payload[]): string {
+  return items.map(p => {
+    const d = new Date(p.timestamp);
+    const time = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    const who = p.sender_name || p.sender.split('@')[0];
+    const where = p.is_group ? `${p.chat_name || p.chat_jid} / ${who}` : (p.chat_name || who);
+    const text = p.text.length > 500 ? `${p.text.slice(0, 500)}…` : p.text;
+    return `[${time}] ${where}: ${text} (${p.chat_jid})`;
+  }).join('\n');
+}
+
+export function chatFilter(spec = process.env.ORCA_NOTIFY_CHATS) {
+  const wanted = new Set((spec ?? '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
+  return (p: Payload) => !wanted.size || wanted.has(p.chat_jid.toLowerCase()) || wanted.has(p.chat_name.toLowerCase());
+}
+
+function pidAlive(pid: number) {
+  try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
+}
+
+// One notifier per store dir, so two Orca sessions running this MCP don't double-send.
+// shortcut: a recycled PID of a dead holder blocks takeover until that PID exits; fine for a desktop machine.
+export function acquireLock(path: string, pid = process.pid): boolean {
+  for (let i = 0; i < 2; i++) {
+    try {
+      writeFileSync(path, String(pid), { flag: 'wx' });
+      process.once('exit', () => { try { if (readFileSync(path, 'utf8') === String(pid)) unlinkSync(path); } catch {} });
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return false;
+      const holder = Number(readFileSync(path, 'utf8')) || 0;
+      if (holder === pid) return true;
+      if (holder && pidAlive(holder)) return false;
+      try { unlinkSync(path); } catch {}
+    }
+  }
+  return false;
+}
+
+async function sendToOrca(bot: string, items: Payload[]) {
+  const orca = Bun.which('orca');
+  if (!orca) return console.error('Orca notify skipped: orca not found on PATH');
+  const proc = Bun.spawn([orca, 'orchestration', 'send', '--to', `bot:${bot}`, '--type', 'handoff',
+    '--subject', `WhatsApp: ${items.length} mensajes nuevos`, '--body-file', '-'], {
+    stdin: new TextEncoder().encode(buildOrcaBody(items)),
+    stdout: 'pipe', // never inherit: our stdout is the MCP stdio channel
+    stderr: 'pipe',
+  });
+  const timer = setTimeout(() => proc.kill(), 30_000);
+  const [code, err] = await Promise.all([proc.exited, new Response(proc.stderr).text(), new Response(proc.stdout).text()]);
+  clearTimeout(timer);
+  if (code !== 0) console.error(`Orca notify failed (exit ${code}): ${err.trim().slice(0, 300)}`);
+}
+
 function sessionDirs(): string[] {
   return Object.values(readSessionsRegistry().sessions)
     .map(s => !s.dir || s.dir === '.' ? storeDir : join(storeDir, s.dir));
 }
 
-// Polls each session's messages.db for new incoming rows and POSTs them to WEBHOOK_URL.
-export function startWebhook(url = process.env.WEBHOOK_URL) {
-  if (!url) return;
+// Polls each session's messages.db for new incoming rows; POSTs them to WEBHOOK_URL
+// and/or batches them into an `orca orchestration send` to bot ORCA_NOTIFY_BOT.
+export function startWebhook() {
+  loadLocalEnv();
+  const url = process.env.WEBHOOK_URL;
+  const bot = process.env.ORCA_NOTIFY_BOT;
+  if (!url && !bot) return;
+  const wantChat = chatFilter();
+  const pending: Payload[] = [];
+  if (bot) {
+    const lockPath = join(storeDir, 'orca-notify.lock');
+    const intervalSec = Number(process.env.ORCA_NOTIFY_INTERVAL_SEC) || 60;
+    let flushing = false;
+    const flush = setInterval(() => {
+      if (flushing || !pending.length) return;
+      const items = pending.splice(0);
+      if (!acquireLock(lockPath)) return; // another MCP process notifies; drop ours
+      flushing = true;
+      sendToOrca(bot, items).catch(error => console.error(`Orca notify failed: ${error instanceof Error ? error.message : error}`))
+        .finally(() => { flushing = false; });
+    }, intervalSec * 1000);
+    flush.unref();
+    console.error(`Orca notify enabled for bot ${bot} every ${intervalSec}s`);
+  }
   const lastRowid = new Map<string, number>();
   const sent = new Set<string>(); // INSERT OR REPLACE gives edited rows a new rowid
   const tick = async () => {
@@ -63,6 +149,8 @@ export function startWebhook(url = process.env.WEBHOOK_URL) {
         if (sent.size > 10_000) sent.delete(sent.values().next().value!);
         const payload = buildWebhookPayload(row);
         payload.sender_name = contacts.name(payload.sender) ?? '';
+        if (bot && wantChat(payload) && pending.length < 500) pending.push(payload);
+        if (!url) continue;
         // Never log the URL: it may embed a secret.
         await fetch(url, {
           method: 'POST',
@@ -81,5 +169,5 @@ export function startWebhook(url = process.env.WEBHOOK_URL) {
       .finally(() => { running = false; });
   }, POLL_MS);
   timer.unref();
-  console.error('Webhook enabled for new incoming messages');
+  if (url) console.error('Webhook enabled for new incoming messages');
 }

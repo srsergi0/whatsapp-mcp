@@ -27,3 +27,4 @@ whatsapp-bridge/whatsapp-bridge-*
 
 # Bun server
 node_modules/
+.env.local
