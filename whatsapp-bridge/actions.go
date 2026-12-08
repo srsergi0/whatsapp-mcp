@@ -225,6 +225,142 @@ func registerActionHandler(sessions *SessionManager) {
 				"default_session": sessions.DefaultName(),
 			})
 			return
+
+		case "list_hooks":
+			hooks := sessions.Hooks()
+			if hooks == nil {
+				fail(fmt.Errorf("hook manager not initialized"))
+				return
+			}
+			list := hooks.List()
+			ok("hooks", map[string]interface{}{
+				"command_hooks_allowed": hooks.CommandHooksAllowed(),
+				"count":                 len(list),
+				"hooks":                 list,
+			})
+			return
+
+		case "get_hook":
+			hooks := sessions.Hooks()
+			if hooks == nil {
+				fail(fmt.Errorf("hook manager not initialized"))
+				return
+			}
+			rule, err := hooks.Get(pStr(p, "id"))
+			if err != nil {
+				fail(err)
+				return
+			}
+			ok("hook", rule)
+			return
+
+		case "create_hook":
+			hooks := sessions.Hooks()
+			if hooks == nil {
+				fail(fmt.Errorf("hook manager not initialized"))
+				return
+			}
+			in, err := decodeHookRuleInput(p)
+			if err != nil {
+				fail(err)
+				return
+			}
+			created, err := hooks.Create(in)
+			if err != nil {
+				fail(err)
+				return
+			}
+			writeAction(w, true, "hook created", created, created.ID)
+			return
+
+		case "update_hook":
+			hooks := sessions.Hooks()
+			if hooks == nil {
+				fail(fmt.Errorf("hook manager not initialized"))
+				return
+			}
+			id := pStr(p, "id")
+			in, err := decodeHookRuleInput(p)
+			if err != nil {
+				fail(err)
+				return
+			}
+			updated, err := hooks.Update(id, in)
+			if err != nil {
+				fail(err)
+				return
+			}
+			writeAction(w, true, "hook updated", updated, updated.ID)
+			return
+
+		case "delete_hook":
+			hooks := sessions.Hooks()
+			if hooks == nil {
+				fail(fmt.Errorf("hook manager not initialized"))
+				return
+			}
+			id := pStr(p, "id")
+			if err := hooks.Delete(id); err != nil {
+				fail(err)
+				return
+			}
+			ok("hook deleted", map[string]interface{}{"deleted": id})
+			return
+
+		case "enable_hook":
+			hooks := sessions.Hooks()
+			if hooks == nil {
+				fail(fmt.Errorf("hook manager not initialized"))
+				return
+			}
+			rule, err := hooks.SetEnabled(pStr(p, "id"), true)
+			if err != nil {
+				fail(err)
+				return
+			}
+			writeAction(w, true, "hook enabled", rule, rule.ID)
+			return
+
+		case "disable_hook":
+			hooks := sessions.Hooks()
+			if hooks == nil {
+				fail(fmt.Errorf("hook manager not initialized"))
+				return
+			}
+			rule, err := hooks.SetEnabled(pStr(p, "id"), false)
+			if err != nil {
+				fail(err)
+				return
+			}
+			writeAction(w, true, "hook disabled", rule, rule.ID)
+			return
+
+		case "test_hook":
+			hooks := sessions.Hooks()
+			if hooks == nil {
+				fail(fmt.Errorf("hook manager not initialized"))
+				return
+			}
+			dlv, err := hooks.Test(pStr(p, "id"), decodeHookTestRequest(p))
+			if err != nil {
+				fail(err)
+				return
+			}
+			writeAction(w, true, "hook tested", dlv, dlv.ID)
+			return
+
+		case "get_hook_deliveries":
+			hooks := sessions.Hooks()
+			if hooks == nil {
+				fail(fmt.Errorf("hook manager not initialized"))
+				return
+			}
+			items := hooks.Deliveries(pInt(p, "limit"), pStr(p, "rule_id"))
+			ok("hook deliveries", map[string]interface{}{
+				"count":      len(items),
+				"deliveries": items,
+			})
+			return
 		}
 
 		// Resolve target session (auto-creating named sessions on start_pairing for 1-step UX)

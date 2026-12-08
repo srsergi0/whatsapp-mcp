@@ -30,6 +30,14 @@ modify groups and delete chats. Recommended posture:
 - Review any prompt/instruction file you import from third parties before
   letting an agent run it against a live account (prompt injection via
   messages is a real risk: message content is data, not instructions).
+- Local command hooks (`type: "command"` in `hook_action` / `/api/hooks`) are
+  **disabled by default** to prevent prompt-injected agents from registering
+  arbitrary host commands. Opt in explicitly with
+  `WHATSAPP_BRIDGE_ALLOW_COMMAND_HOOKS=1` only when you want local command
+  execution; payloads are delivered on `stdin` via `exec.CommandContext`
+  (never interpolated into a shell). Webhook `secret` values and sensitive
+  headers are redacted in all API responses and stored with `0600` permissions
+  in `whatsapp-bridge/store/hooks.json`.
 
 ## Account risk
 
