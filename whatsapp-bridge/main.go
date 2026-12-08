@@ -764,6 +764,11 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 
 // Handle regular incoming messages with media support
 func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
+	handleMessageWithHooks(client, messageStore, defaultSessionName, nil, msg, logger)
+}
+
+// handleMessageWithHooks persists a live incoming message and dispatches matching real-time event hooks.
+func handleMessageWithHooks(client *whatsmeow.Client, messageStore *MessageStore, sessionName string, hooks *HookManager, msg *events.Message, logger waLog.Logger) {
 	// Save message to database
 	chatJID := msg.Info.Chat.String()
 	sender := msg.Info.Sender.ToNonAD().String()
@@ -813,6 +818,29 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		}
 		if qID, qSender, qText, ok := extractQuoteInfo(msg.Message); ok {
 			_ = messageStore.StoreQuote(msg.Info.ID, chatJID, qID, qSender, qText)
+		}
+		// Dispatch real-time event hooks asynchronously (live messages only, never HistorySync).
+		if hooks != nil {
+			if sessionName == "" {
+				sessionName = defaultSessionName
+			}
+			mentionedJIDs, mentionsMe := extractMentionsInfo(client, msg.Message, content)
+			hooks.OnIncomingMessage(IncomingHookEvent{
+				Session:       sessionName,
+				ChatJID:       chatJID,
+				ChatName:      name,
+				IsGroup:       msg.Info.Chat.Server == types.GroupServer,
+				MessageID:     msg.Info.ID,
+				Sender:        sender,
+				SenderName:    resolveSenderName(client, msg),
+				Timestamp:     msg.Info.Timestamp,
+				Content:       content,
+				MediaType:     mediaType,
+				Filename:      filename,
+				IsFromMe:      msg.Info.IsFromMe,
+				MentionsMe:    mentionsMe,
+				MentionedJIDs: mentionedJIDs,
+			})
 		}
 		// Log message reception
 		timestamp := msg.Info.Timestamp.Format("2006-01-02 15:04:05")
@@ -1282,6 +1310,7 @@ func startRESTServer(sessions *SessionManager, port int, token string) (int, err
 	})
 
 	registerActionHandler(sessions)
+	registerHookHandlers(http.DefaultServeMux, sessions.Hooks())
 
 	// Bind local loopback listener (auto-selecting a free port when port == 0)
 	ln, boundPort, err := bindLocalListener(port)
@@ -1426,10 +1455,13 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 		// If we didn't get a name, try group info
 		if name == "" {
-			groupInfo, err := client.GetGroupInfo(context.Background(), jid)
-			if err == nil && groupInfo.Name != "" {
-				name = groupInfo.Name
-			} else {
+			if client != nil {
+				groupInfo, err := client.GetGroupInfo(context.Background(), jid)
+				if err == nil && groupInfo.Name != "" {
+					name = groupInfo.Name
+				}
+			}
+			if name == "" {
 				// Fallback name for groups
 				name = fmt.Sprintf("Group %s", jid.User)
 			}
@@ -1441,15 +1473,20 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		logger.Infof("Getting name for contact: %s", chatJID)
 
 		// Just use contact info (full name)
-		contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
-		if err == nil && contact.FullName != "" {
-			name = contact.FullName
-		} else if sender != "" {
-			// Fallback to sender
-			name = sender
-		} else {
-			// Last fallback to JID
-			name = jid.User
+		if client != nil && client.Store != nil && client.Store.Contacts != nil {
+			contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
+			if err == nil && contact.FullName != "" {
+				name = contact.FullName
+			}
+		}
+		if name == "" {
+			if sender != "" {
+				// Fallback to sender
+				name = sender
+			} else {
+				// Last fallback to JID
+				name = jid.User
+			}
 		}
 
 		logger.Infof("Using contact name: %s", name)

@@ -12,6 +12,7 @@
 | `chat_memory` | Leer, guardar o borrar una nota por conversación |
 | `message_action`, `chat_action` | Envío, edición, multimedia y organización de chats |
 | `poll`, `group`, `community`, `channel`, `account_action` | Acciones por área de WhatsApp |
+| `hook_action` | Gestionar hooks nativos en tiempo real (`list`, `get`, `create`, `update`, `delete`, `enable`, `disable`, `test`, `deliveries`, `help`) — ver [HOOKS.md](HOOKS.md) |
 
 En una herramienta agrupada, llama con `action: "help"` para listar sus
 acciones. Añade `params: {"action":"vote_in_poll"}` para ver los parámetros

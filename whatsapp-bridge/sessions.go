@@ -42,6 +42,7 @@ type WhatsAppSession struct {
 	Container *sqlstore.Container
 	Store     *MessageStore
 	PairMgr   *pairingManager
+	Hooks     *HookManager
 	Logger    waLog.Logger
 }
 
@@ -118,8 +119,17 @@ type SessionManager struct {
 	defaultSession string
 	sessions       map[string]*WhatsAppSession
 	meta           map[string]SessionMeta
+	hooks          *HookManager
 	logger         waLog.Logger
 	dbLog          waLog.Logger
+}
+
+// Hooks returns the bridge-wide real-time event hook manager.
+func (m *SessionManager) Hooks() *HookManager {
+	if m == nil {
+		return nil
+	}
+	return m.hooks
 }
 
 func (m *SessionManager) registryPath() string {
@@ -231,6 +241,7 @@ func (m *SessionManager) openSession(meta SessionMeta) (*WhatsAppSession, error)
 		Container: container,
 		Store:     messageStore,
 		PairMgr:   &pairingManager{},
+		Hooks:     m.hooks,
 		Logger:    sessLogger,
 	}
 	attachSessionEventHandler(sess)
@@ -286,7 +297,7 @@ func attachSessionEventHandler(sess *WhatsAppSession) {
 			if handleInteractionEvent(client, messageStore, v, logger) {
 				return
 			}
-			handleMessage(client, messageStore, v, logger)
+			handleMessageWithHooks(client, messageStore, sess.Name, sess.Hooks, v, logger)
 
 		case *events.Receipt:
 			ids := []string{}
@@ -337,11 +348,20 @@ func NewSessionManager(baseDir string, logger, dbLog waLog.Logger) (*SessionMana
 	if err := os.MkdirAll(baseDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create base store directory: %w", err)
 	}
+	hooksPath := resolveHooksConfigPath(baseDir)
+	hooksMgr, err := NewHookManager(hooksPath, logger)
+	if err != nil {
+		if logger != nil {
+			logger.Warnf("Could not load hooks config, starting with empty rules: %v", err)
+		}
+		hooksMgr = newEmptyHookManager(hooksPath, logger)
+	}
 	mgr := &SessionManager{
 		baseDir:        baseDir,
 		defaultSession: defaultSessionName,
 		sessions:       map[string]*WhatsAppSession{},
 		meta:           map[string]SessionMeta{},
+		hooks:          hooksMgr,
 		logger:         logger,
 		dbLog:          dbLog,
 	}
@@ -597,15 +617,19 @@ func (m *SessionManager) List() map[string]interface{} {
 	}
 }
 
-// ShutdownAll cleanly disconnects and closes every active WhatsApp session.
+// ShutdownAll cleanly disconnects and closes every active WhatsApp session and the event hook dispatcher.
 func (m *SessionManager) ShutdownAll() {
 	m.mu.Lock()
 	list := make([]*WhatsAppSession, 0, len(m.sessions))
 	for _, s := range m.sessions {
 		list = append(list, s)
 	}
+	hooks := m.hooks
 	m.mu.Unlock()
 
+	if hooks != nil {
+		hooks.Shutdown()
+	}
 	for _, s := range list {
 		s.Close()
 	}
