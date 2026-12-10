@@ -1,9 +1,10 @@
 import { expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Database } from 'bun:sqlite';
-import { acquireLock, releaseLock, buildOrcaBody, buildWebhookPayload, chatFilter, collectSince, deliverPending, isServiceMode, loadLocalEnv, notifyAllowed, readMarks, readWebhookState, sessionFilter, webhookConfigured, webhookEnvKey, webhookTargetFor, writeWebhookState } from './webhook';
+import { acquireLock, releaseLock, buildOrcaBody, buildWebhookPayload, chatFilter, collectSince, deliverPending, isServiceMode, loadLocalEnv, notifyAllowed, readMarks, readWebhookState, sessionFilter, webhookEnvKey, webhookRouteFor, writeWebhookState } from './webhook';
+import { clearSessionWebhook, describeWebhook, maskWebhookUrl, readSessionWebhook, validateWebhookUrl, writeSessionWebhook } from './session-webhook';
 
 test('buildWebhookPayload maps a messages.db row to the webhook JSON', () => {
   const row = {
@@ -160,16 +161,48 @@ test('deliverPending resumes from persisted state: no loss on failure, no resend
   }
 });
 
-test('webhookTargetFor: WEBHOOK_URL_<SESSION> wins, WEBHOOK_URL is the fallback', () => {
-  const env = { WEBHOOK_URL: 'https://a', WEBHOOK_URL_DEFAULT: 'https://b', WEBHOOK_URL_MI_CUENTA: ' ', WEBHOOK_URL_OTRA_2: 'https://c' };
+test('session webhook config: stored 600 next to the session, masked when shown, re-read on change', () => {
+  const root = mkdtempSync(join(tmpdir(), 'webhook-cfg-'));
+  const def = join(root, 'def'), emp = join(root, 'emp'), otra = join(root, 'otra');
+  for (const d of [def, emp, otra]) mkdirSync(d);
+  const env = { WEBHOOK_URL: 'https://global.example/x/wh_glob/secret', WEBHOOK_URL_OTRA: 'https://legacy.example/k' };
+  try {
+    expect(readSessionWebhook(def)).toBeUndefined();
+    expect(webhookRouteFor('default', def, env)).toEqual({ url: env.WEBHOOK_URL, source: 'global' });
+    expect(webhookRouteFor('otra', otra, env)).toEqual({ url: env.WEBHOOK_URL_OTRA, source: 'env_session' }); // deprecated fallback
+    expect(webhookRouteFor('empresa', emp, {})).toBeUndefined();
+
+    writeSessionWebhook(def, ' https://hooks.example.com/hooks/wh_abc123/s3cr3tKey ');
+    expect(statSync(join(def, 'webhook.json')).mode & 0o777).toBe(0o600);
+    expect(webhookRouteFor('default', def, env)).toEqual({ url: 'https://hooks.example.com/hooks/wh_abc123/s3cr3tKey', source: 'session' });
+    const shown = describeWebhook('default', def, env);
+    expect(shown).toEqual({ configured: true, url: 'https://hooks.example.com/…/wh_abc123/…', source: 'session' });
+    expect(JSON.stringify(shown)).not.toContain('s3cr3t');
+
+    // a change is picked up without restart (mtime/size cache)
+    writeSessionWebhook(def, 'https://other.example.com/wh_zz9');
+    expect(readSessionWebhook(def)).toBe('https://other.example.com/wh_zz9');
+    expect(clearSessionWebhook(def)).toBe(true);
+    expect(clearSessionWebhook(def)).toBe(false);
+    expect(webhookRouteFor('default', def, env)?.source).toBe('global');
+    expect(describeWebhook('empresa', emp, {})).toEqual({ configured: false });
+
+    writeFileSync(join(emp, 'webhook.json'), 'not json');
+    expect(readSessionWebhook(emp)).toBeUndefined();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('validateWebhookUrl / maskWebhookUrl never echo secrets', () => {
+  expect(() => validateWebhookUrl('ftp://x/secret')).toThrow(/https/);
+  expect(() => validateWebhookUrl('nope secret')).toThrow(/no es una URL/);
+  try { validateWebhookUrl('nope secret'); } catch (e) { expect(String(e)).not.toContain('secret'); }
+  expect(maskWebhookUrl('https://h.example/a/b/c?token=secret')).toBe('https://h.example/…?…');
+  expect(maskWebhookUrl('https://user:pw@h.example/wh_1')).toBe('https://h.example/wh_1');
+  expect(maskWebhookUrl('https://h.example')).toBe('https://h.example');
+  expect(maskWebhookUrl('WEBHOOK_URL')).toBe('(URL no válida)');
   expect(webhookEnvKey('mi-cuenta')).toBe('WEBHOOK_URL_MI_CUENTA');
-  expect(webhookTargetFor('default', env)).toBe('WEBHOOK_URL_DEFAULT');
-  expect(webhookTargetFor('empresa', env)).toBe('WEBHOOK_URL');
-  expect(webhookTargetFor('mi-cuenta', env)).toBe('WEBHOOK_URL'); // blank own URL: fallback
-  expect(webhookTargetFor('otra_2', env)).toBe('WEBHOOK_URL_OTRA_2');
-  expect(webhookTargetFor('empresa', { WEBHOOK_URL_DEFAULT: 'https://b' })).toBeUndefined();
-  expect(webhookConfigured({ WEBHOOK_URL_DEFAULT: 'https://b' })).toBe(true);
-  expect(webhookConfigured({ WEBHOOK_URL: '', OTHER: 'x' })).toBe(false);
 });
 
 test('deliverPending: per-session URLs, a down endpoint does not block the other, no loss or resend', async () => {
@@ -185,14 +218,17 @@ test('deliverPending: per-session URLs, a down endpoint does not block the other
   };
   const def = mk('default'), emp = mk('empresa'), otra = mk('otra');
   const dirs: [string, string][] = [['default', def.dir], ['empresa', emp.dir], ['otra', otra.dir]];
-  const env = { WEBHOOK_URL: 'https://shared', WEBHOOK_URL_DEFAULT: 'https://own' };
-  const route = (s: string) => webhookTargetFor(s, env);
+  const OWN = 'https://own/wh_1/k', SHARED = 'https://shared/';
+  writeSessionWebhook(def.dir, OWN);
+  const env = { WEBHOOK_URL: SHARED };
+  const dirOf = Object.fromEntries(dirs);
+  const route = (s: string) => webhookRouteFor(s, dirOf[s], env)?.url;
   const statePath = join(root, 'webhook-state.json');
   const posted: string[] = [];
   let down = new Set<string>();
   const post = async (t: string, p: { message_id: string; session: string }) => {
     if (down.has(t)) return false;
-    posted.push(`${t}:${p.session}:${p.message_id}`);
+    posted.push(`${t === OWN ? 'OWN' : 'SHARED'}:${p.session}:${p.message_id}`);
     return true;
   };
   const tick = async (r: (s: string) => string | undefined = route) => {
@@ -205,29 +241,29 @@ test('deliverPending: per-session URLs, a down endpoint does not block the other
     def.add('d0'); emp.add('e0'); otra.add('o0');
     await tick(); // first sight: no backfill
     def.add('d1'); emp.add('e1'); otra.add('o1');
-    down = new Set(['WEBHOOK_URL_DEFAULT']);
-    expect(await tick()).toEqual({ WEBHOOK_URL_DEFAULT: false, WEBHOOK_URL: true });
-    expect(posted).toEqual(['WEBHOOK_URL:empresa:e1', 'WEBHOOK_URL:otra:o1']);
+    down = new Set([OWN]);
+    expect(await tick()).toEqual({ [OWN]: false, [SHARED]: true });
+    expect(posted).toEqual(['SHARED:empresa:e1', 'SHARED:otra:o1']);
 
     // the default endpoint is backing off (route skips it): the shared one keeps delivering
     emp.add('e2');
-    expect(await tick(s => (s === 'default' ? undefined : route(s)))).toEqual({ WEBHOOK_URL: true });
-    expect(posted.at(-1)).toBe('WEBHOOK_URL:empresa:e2');
+    expect(await tick(s => (s === 'default' ? undefined : route(s)))).toEqual({ [SHARED]: true });
+    expect(posted.at(-1)).toBe('SHARED:empresa:e2');
 
     // shared endpoint now down, default back: default gets its backlog, shared keeps its own
     def.add('d2'); emp.add('e3');
-    down = new Set(['WEBHOOK_URL']);
-    expect(await tick()).toEqual({ WEBHOOK_URL_DEFAULT: true, WEBHOOK_URL: false });
-    expect(posted.slice(-2)).toEqual(['WEBHOOK_URL_DEFAULT:default:d1', 'WEBHOOK_URL_DEFAULT:default:d2']);
+    down = new Set([SHARED]);
+    expect(await tick()).toEqual({ [OWN]: true, [SHARED]: false });
+    expect(posted.slice(-2)).toEqual(['OWN:default:d1', 'OWN:default:d2']);
 
     down = new Set();
-    expect(await tick()).toEqual({ WEBHOOK_URL_DEFAULT: true, WEBHOOK_URL: true });
-    expect(posted.slice(-1)).toEqual(['WEBHOOK_URL:empresa:e3']);
-    expect(await tick()).toEqual({ WEBHOOK_URL_DEFAULT: true, WEBHOOK_URL: true });
+    expect(await tick()).toEqual({ [OWN]: true, [SHARED]: true });
+    expect(posted.slice(-1)).toEqual(['SHARED:empresa:e3']);
+    expect(await tick()).toEqual({ [OWN]: true, [SHARED]: true });
     // each message exactly once, to the URL of its session
     expect([...posted].sort()).toEqual([
-      'WEBHOOK_URL:empresa:e1', 'WEBHOOK_URL:empresa:e2', 'WEBHOOK_URL:empresa:e3', 'WEBHOOK_URL:otra:o1',
-      'WEBHOOK_URL_DEFAULT:default:d1', 'WEBHOOK_URL_DEFAULT:default:d2',
+      'OWN:default:d1', 'OWN:default:d2',
+      'SHARED:empresa:e1', 'SHARED:empresa:e2', 'SHARED:empresa:e3', 'SHARED:otra:o1',
     ]);
   } finally {
     for (const x of [def, emp, otra]) x.db.close();

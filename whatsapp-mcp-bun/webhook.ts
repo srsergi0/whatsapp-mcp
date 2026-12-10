@@ -1,9 +1,12 @@
 import { Database } from 'bun:sqlite';
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { storeDir } from './bridge';
 import { readContacts } from './contacts';
 import { readSessionsRegistry } from './sessions';
+import { maskWebhookUrl, webhookRouteFor } from './session-webhook';
+
+export { webhookEnvKey, webhookRouteFor } from './session-webhook';
 
 const POLL_MS = 2_000;
 const MAX_AGE_MS = 10 * 60 * 1000; // skip history-sync backfill of old messages
@@ -184,23 +187,7 @@ export function writeWebhookState(path: string, state: WebhookState) {
 
 const SENT_KEEP = 2_000;
 
-// WEBHOOK_URL_<SESSION> (session name uppercased, '-' -> '_') overrides WEBHOOK_URL for that session.
-export function webhookEnvKey(session: string) {
-  return `WEBHOOK_URL_${session.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
-}
-
-// Returns the env var name that holds this session's URL (never the URL itself, so it is safe to log).
-export function webhookTargetFor(session: string, env: Record<string, string | undefined> = process.env): string | undefined {
-  const own = webhookEnvKey(session);
-  if (env[own]?.trim()) return own;
-  return env.WEBHOOK_URL?.trim() ? 'WEBHOOK_URL' : undefined;
-}
-
-export function webhookConfigured(env: Record<string, string | undefined> = process.env) {
-  return Object.entries(env).some(([k, v]) => /^WEBHOOK_URL(_[A-Z0-9_]+)?$/.test(k) && !!v?.trim());
-}
-
-// Delivers incoming rows past each dir's mark, in order, each session to its own target (see webhookTargetFor).
+// Delivers incoming rows past each dir's mark, in order, each session to its own target URL (see webhookRouteFor).
 // The mark advances only past rows that were delivered (or skipped as stale/duplicate), so a failed POST is
 // retried next tick and a restart neither loses nor resends messages. Each target runs on its own: a failing
 // endpoint stops only its sessions, the others keep going. `route` returns undefined to skip a session
@@ -249,7 +236,7 @@ export async function deliverPending(
   try {
     await Promise.all([...byTarget].map(async ([target, list]) => {
       results[target] = await deliverTarget(target, list).catch(error => {
-        console.error(`Webhook ${target} poll failed: ${error instanceof Error ? error.message : error}`);
+        console.error(`Webhook ${maskWebhookUrl(target)} poll failed: ${error instanceof Error ? error.message : error}`);
         return false;
       });
     }));
@@ -260,7 +247,8 @@ export async function deliverPending(
 }
 
 // true = delivered (or rejected for good with 4xx); false = retry later (network error, 5xx, 429).
-async function postWebhook(target: string, url: string, payload: Payload): Promise<boolean> {
+async function postWebhook(url: string, payload: Payload): Promise<boolean> {
+  const label = maskWebhookUrl(url); // never log the full URL: it may embed a secret
   try {
     const res = await fetch(url, {
       method: 'POST',
@@ -269,57 +257,87 @@ async function postWebhook(target: string, url: string, payload: Payload): Promi
       signal: AbortSignal.timeout(5_000),
     });
     if (res.ok) return true;
-    // Never log the URL: it may embed a secret.
-    console.error(`Webhook ${target} POST returned HTTP ${res.status}${res.status === 429 || res.status >= 500 ? ', will retry' : ', dropped'}`);
+    console.error(`Webhook ${label} POST returned HTTP ${res.status}${res.status === 429 || res.status >= 500 ? ', will retry' : ', dropped'}`);
     return !(res.status === 429 || res.status >= 500);
   } catch (error) {
-    console.error(`Webhook ${target} POST failed: ${error instanceof Error ? error.name : 'error'}, will retry`);
+    console.error(`Webhook ${label} POST failed: ${error instanceof Error ? error.name : 'error'}, will retry`);
     return false;
   }
 }
 
-// Polls each session's messages.db for new incoming rows; POSTs them to the session's WEBHOOK_URL_<SESSION>
-// (or WEBHOOK_URL) and/or batches them into an `orca orchestration send` to bot ORCA_NOTIFY_BOT.
+// Cheap change detector for a session's messages.db (+ WAL): a session whose db did not change since its
+// last fully delivered tick is skipped without opening it, so idle sessions cost two stats per tick.
+function dbStamp(dir: string) {
+  return ['messages.db', 'messages.db-wal'].map(f => {
+    try { const st = statSync(join(dir, f)); return `${st.mtimeMs}:${st.size}`; } catch { return '-'; }
+  }).join('|');
+}
+
+export function describeRoutes(routes: Map<string, string>) {
+  return [...routes].map(([session, url]) => `${session}->${maskWebhookUrl(url)}`).join(', ') || 'none';
+}
+
+// Polls each session's messages.db for new incoming rows and POSTs them to the session's webhook
+// (<session dir>/webhook.json, else deprecated WEBHOOK_URL_<SESSION>, else WEBHOOK_URL). One timer for all
+// sessions; the config is re-read every tick (mtime-cached), so changes made from the MCP apply without a
+// restart. Also starts the `orca orchestration send` notifier when ORCA_NOTIFY_BOT is set.
 export function startWebhook({ service = isServiceMode() } = {}) {
   loadLocalEnv();
-  const hasUrl = webhookConfigured(process.env);
   const bot = process.env.ORCA_NOTIFY_BOT;
-  if ((hasUrl || bot) && !notifyAllowed(process.env, service)) {
+  if (!notifyAllowed(process.env, service)) {
     console.error('Notifications left to the --service process (NOTIFY_ONLY_SERVICE=1)');
     return;
   }
   if (bot) startOrcaNotify(bot);
-  if (!hasUrl) return;
   // One sender per store dir; progress lives in the store so a restart or a takeover resumes where it stopped.
   const lockPath = join(storeDir, 'webhook.lock');
   const statePath = join(storeDir, 'webhook-state.json');
   let running = false;
   let holding = false;
-  const backoffUntil = new Map<string, number>(); // per target: one endpoint down never delays another
-  const timer = setInterval(() => {
-    if (running) return;
+  let lastRoutes = '';
+  const backoffUntil = new Map<string, number>(); // per URL: one endpoint down never delays another
+  const delivered = new Map<string, string>(); // dir -> dbStamp when everything up to it was delivered
+  const tick = async () => {
+    const routes = new Map<string, string>();
+    const dirs = sessionDirs();
+    for (const [session, dir] of dirs) {
+      const route = webhookRouteFor(session, dir);
+      if (route) routes.set(session, route.url);
+    }
+    const desc = describeRoutes(routes);
+    if (desc !== lastRoutes) { lastRoutes = desc; console.error(`Webhook routes: ${desc}`); }
+    if (!routes.size) return; // nothing configured: don't even take the lock
     if (!acquireLock(lockPath)) { holding = false; return; }
     if (!holding) { holding = true; console.error('Webhook sender: this process holds webhook.lock'); }
+    const now = Date.now();
+    const stamps = new Map<string, string>();
+    const pending = dirs.filter(([session, dir]) => {
+      const url = routes.get(session);
+      if (!url || now < (backoffUntil.get(url) ?? 0)) return false;
+      const stamp = dbStamp(dir);
+      stamps.set(dir, stamp);
+      return delivered.get(dir) !== stamp;
+    });
+    if (!pending.length) return;
+    const state = readWebhookState(statePath);
+    const results = await deliverPending(pending, state, s => routes.get(s), postWebhook);
+    writeWebhookState(statePath, state);
+    for (const [url, ok] of Object.entries(results)) {
+      if (ok) backoffUntil.delete(url); else backoffUntil.set(url, Date.now() + 10_000);
+    }
+    for (const [session, dir] of pending) {
+      if (results[routes.get(session)!]) delivered.set(dir, stamps.get(dir)!); else delivered.delete(dir);
+    }
+  };
+  const timer = setInterval(() => {
+    if (running) return;
     running = true;
-    (async () => {
-      const now = Date.now();
-      const route = (session: string) => {
-        const target = webhookTargetFor(session);
-        return target && now >= (backoffUntil.get(target) ?? 0) ? target : undefined;
-      };
-      const state = readWebhookState(statePath);
-      const results = await deliverPending(sessionDirs(), state, route, (target, p) => postWebhook(target, process.env[target]!.trim(), p));
-      writeWebhookState(statePath, state);
-      for (const [target, ok] of Object.entries(results)) {
-        if (ok) backoffUntil.delete(target); else backoffUntil.set(target, Date.now() + 10_000);
-      }
-    })()
+    tick()
       .catch(error => console.error(`Webhook poll failed: ${error instanceof Error ? error.message : error}`))
       .finally(() => { running = false; });
   }, POLL_MS);
   timer.unref();
-  const routes = sessionDirs().map(([session]) => `${session}->${webhookTargetFor(session) ?? 'none'}`).join(', ');
-  console.error(`Webhook enabled for new incoming messages${service ? ' (service mode)' : ''}: ${routes}`);
+  console.error(`Webhook sender started${service ? ' (service mode)' : ''}; per-session config in <session dir>/webhook.json`);
 }
 
 // Only the lock holder reads and sends. Progress lives in a shared marks file, so whichever

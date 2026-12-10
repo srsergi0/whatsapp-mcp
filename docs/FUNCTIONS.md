@@ -3,6 +3,8 @@
 | Herramienta | Función |
 | --- | --- |
 | `session_status` | Estado de conexión y vinculación |
+| `sessions` | Cuentas simultáneas (`list`, `create`, `set_default`, `remove`) y webhook de cada sesión (`webhook`, `set_webhook`, `clear_webhook`; `webhook_url` también en `create`). La URL solo se muestra enmascarada |
+| `session_pair` | Vincular una cuenta; `webhook_url` opcional para fijar su webhook |
 | `get_messages` | Historial local y búsqueda, en formato compacto o JSON |
 | `inbox` | Chats recientes, pendientes de tu respuesta o pendientes de la suya |
 | `search_groups` | Buscar o listar grupos priorizando actividad reciente, con límite y formato compacto |

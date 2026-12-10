@@ -12,7 +12,8 @@ import { findActions, type Action } from './action-help';
 import { actionOutput } from './action-output';
 import { startHttpServer } from './http';
 import { clearSessionsRegistryCache, resolveSessionStoreDir } from './sessions';
-import { isServiceMode, startWebhook } from './webhook';
+import { isServiceMode, loadLocalEnv, startWebhook } from './webhook';
+import { clearSessionWebhook, describeWebhook, maskWebhookUrl, validateWebhookUrl, writeSessionWebhook } from './session-webhook';
 import { performUpdate, readInstalledVersion, readUpdateState, scheduleAutoUpdate } from './updater';
 
 function createMcpServer() {
@@ -76,22 +77,60 @@ function createMcpServer() {
     return compact;
   });
 
+  // Webhook config per session (<session dir>/webhook.json, 600). Responses only ever show the masked URL.
+  const webhookInfo = (session: string) => {
+    loadLocalEnv();
+    return describeWebhook(session, resolveSessionStoreDir(session).dir);
+  };
+  const setWebhook = (session: string | undefined, url: string) => {
+    clearSessionsRegistryCache();
+    const { session: name, dir } = resolveSessionStoreDir(session);
+    writeSessionWebhook(dir, url);
+    return { session: name, webhook: webhookInfo(name) };
+  };
+
   register(
     'sessions',
-    'Manage multiple simultaneous WhatsApp accounts sharing one bridge process (list, create, set_default, remove).',
+    'Manage multiple simultaneous WhatsApp accounts sharing one bridge process (list, create, set_default, remove) and each session\'s incoming-message webhook (webhook, set_webhook, clear_webhook). The webhook URL is stored with the session and applied by the notifier service without restart; responses only show it masked.',
     z.object({
-      action: z.enum(['list', 'create', 'set_default', 'remove']).default('list'),
-      name: z.string().trim().min(1).optional().describe('Session name (e.g. "trabajo", "personal2") for create, set_default, or remove.'),
+      action: z.enum(['list', 'create', 'set_default', 'remove', 'webhook', 'set_webhook', 'clear_webhook']).default('list'),
+      name: z.string().trim().min(1).optional().describe('Session name (e.g. "trabajo", "personal2"). Required for create, set_default, remove; for the webhook actions it defaults to the default session.'),
       set_default: z.boolean().default(false).describe('For create: make the new session the default.'),
       delete_data: z.boolean().default(false).describe('For remove: also delete the session store directory on disk.'),
+      webhook_url: z.string().trim().min(1).optional().describe('For set_webhook (required) or create (optional): http(s) URL that receives each new incoming message of this session as a JSON POST.'),
     }),
-    async ({ action, name, set_default, delete_data }) => {
+    async ({ action, name, set_default, delete_data, webhook_url }) => {
       if (action === 'list') {
         const res = await bridge('action', { action: 'list_sessions' });
         clearSessionsRegistryCache();
-        return res.data;
+        loadLocalEnv();
+        const data = res.data as { sessions?: Array<Record<string, unknown>> };
+        return {
+          ...data,
+          sessions: (data.sessions ?? []).map(s => {
+            try { return { ...s, webhook: webhookInfo(String(s.session)) }; } catch { return s; }
+          }),
+          webhook_fallback: process.env.WEBHOOK_URL?.trim() ? maskWebhookUrl(process.env.WEBHOOK_URL.trim()) : null,
+        };
+      }
+      if (action === 'webhook') {
+        clearSessionsRegistryCache();
+        const { session } = resolveSessionStoreDir(name);
+        return { session, webhook: webhookInfo(session) };
+      }
+      if (action === 'set_webhook') {
+        if (!webhook_url) throw new Error('webhook_url is required for set_webhook.');
+        return setWebhook(name, webhook_url);
+      }
+      if (action === 'clear_webhook') {
+        clearSessionsRegistryCache();
+        const { session, dir } = resolveSessionStoreDir(name);
+        const removed = clearSessionWebhook(dir);
+        return { session, removed, webhook: webhookInfo(session) };
       }
       if (!name) throw new Error(`name is required for sessions action "${action}".`);
+      if (webhook_url && action !== 'create') throw new Error('webhook_url only applies to create or set_webhook.');
+      if (webhook_url) validateWebhookUrl(webhook_url); // fail before creating anything
       const map: Record<string, string> = {
         create: 'create_session',
         set_default: 'set_default_session',
@@ -102,6 +141,7 @@ function createMcpServer() {
         params: { name, set_default, delete_data },
       });
       clearSessionsRegistryCache();
+      if (webhook_url) return { ...res.data, ...setWebhook(name, webhook_url) };
       return res.data;
     },
   );
@@ -123,8 +163,10 @@ function createMcpServer() {
       phone: z.string().min(7).optional().describe('International phone number with country code (e.g. 519XXXXXXXX) to generate an 8-digit pairing code (preferred).'),
       method: z.enum(['code', 'qr']).default('code').describe('Pairing method. Keep "code" (default, recommended); use "qr" only if explicitly requested.'),
       session: z.string().trim().min(1).optional().describe('Optional session name (e.g. "trabajo") to create and link an additional simultaneous account.'),
+      webhook_url: z.string().trim().min(1).optional().describe('Optional http(s) URL that receives this session\'s new incoming messages (same as sessions action=set_webhook).'),
     }),
-    async ({ phone, method, session }) => {
+    async ({ phone, method, session, webhook_url }) => {
+      if (webhook_url) validateWebhookUrl(webhook_url);
       const params: Record<string, unknown> = { method };
       if (phone) params.phone = phone;
       const payload = session
@@ -132,6 +174,7 @@ function createMcpServer() {
         : { action: 'start_pairing', params };
       const result = await bridge('action', payload);
       clearSessionsRegistryCache();
+      if (webhook_url) return { ...result.data, webhook: setWebhook(result.data?.session ?? session, webhook_url).webhook };
       return result.data;
     },
   );
@@ -347,7 +390,7 @@ function createMcpServer() {
 }
 
 // --service: long-lived notifier (systemd). No stdio; keeps the bridge up so messages keep arriving
-// with no chat open, and owns WEBHOOK_URL(_<SESSION>) / ORCA_NOTIFY_BOT. Combine with --http to also serve MCP.
+// with no chat open, and owns the session webhooks (webhook.json / WEBHOOK_URL) and ORCA_NOTIFY_BOT. Combine with --http to also serve MCP.
 const service = isServiceMode();
 
 scheduleAutoUpdate();

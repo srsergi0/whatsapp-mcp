@@ -40,20 +40,26 @@ cd whatsapp-mcp-bun && bun run start:http   # equivale a: bun index.ts --http
 - **Autenticación:** cada petición necesita la cabecera `Authorization: Bearer <token>`, con el token de `whatsapp-bridge/store/mcp-token` (se crea en el primer arranque). Sin ella responde `401`.
 - Sin `--http` el MCP sigue funcionando por stdio como siempre.
 
-**Webhook opcional de mensajes entrantes:** define `WEBHOOK_URL` y cada mensaje nuevo recibido (no los tuyos ni el historial antiguo) se envía por `POST` como JSON:
+**Webhook opcional de mensajes entrantes:** cada mensaje nuevo recibido (no los tuyos ni el historial antiguo) se envía por `POST` como JSON:
 
 ```json
 {"chat_jid":"…@s.whatsapp.net","chat_name":"Ana","sender":"…@s.whatsapp.net","sender_name":"Ana","timestamp":"2026-12-04T14:08:22.125Z","text":"hola","is_group":false,"message_id":"3EB0…","session":"default"}
 ```
 
-**Un webhook por sesión:** `WEBHOOK_URL_<SESION>` (nombre de la sesión en mayúsculas y `-` cambiado por `_`; p. ej. `WEBHOOK_URL_DEFAULT` para `default`, `WEBHOOK_URL_EMPRESA` para `empresa`) envía los mensajes de esa sesión a su propia URL. Las sesiones sin URL propia usan `WEBHOOK_URL`; si tampoco existe, sus mensajes no se envían.
+**Un webhook por sesión, configurado desde el MCP:** la URL es parte de la configuración de cada sesión y se guarda junto a ella (`webhook.json`, permisos `600`, en el directorio de la sesión del store). Sirve para cualquier número de sesiones sin tocar `.env.local`:
 
-```sh
-WEBHOOK_URL=https://…/empresa        # por defecto (p. ej. la automatización de empresa)
-WEBHOOK_URL_DEFAULT=https://…/personal  # solo la sesión default
+```text
+sessions(action="set_webhook", name="empresa", webhook_url="https://…")   # fijar o cambiar
+sessions(action="webhook", name="empresa")                                # ver (enmascarada)
+sessions(action="clear_webhook", name="empresa")                          # quitar
+sessions(action="list")                                                   # cada sesión con su webhook
+sessions(action="create", name="tienda", webhook_url="https://…")         # al crear
+session_pair(session="tienda", phone="519…", webhook_url="https://…")     # al emparejar
 ```
 
-Sin ninguna `WEBHOOK_URL*` queda desactivado. Las URL nunca se escriben en los logs (solo el nombre de la variable, p. ej. `WEBHOOK_URL_DEFAULT`). Solo un proceso envía a la vez (lock `webhook.lock` en el store) y el progreso de cada sesión se guarda en `webhook-state.json`, así que un reinicio no pierde ni duplica mensajes (los de más de 10 minutos se descartan). Si un endpoint falla (error de red, 5xx o 429) se reintenta solo ese endpoint; los demás siguen entregando sin esperar. Un 4xx descarta ese mensaje.
+Las respuestas y los logs solo muestran la URL enmascarada (esquema, host y el id `wh_…` si lo hay; p. ej. `https://hooks.example.com/…/wh_ab12/…`), nunca la ruta completa ni la clave. El servicio aplica los cambios en el siguiente ciclo (≈2 s), sin reiniciar. Orden de prioridad por sesión: su `webhook.json` → `WEBHOOK_URL_<SESION>` en `.env.local` (**obsoleto**, solo compatibilidad; muévelo con `set_webhook`) → `WEBHOOK_URL` como respaldo global; si no hay ninguno, esa sesión no envía.
+
+Solo un proceso envía a la vez (lock `webhook.lock` en el store) y el progreso de cada sesión se guarda en `webhook-state.json`, así que un reinicio o un cambio de URL no pierde ni duplica mensajes (los de más de 10 minutos se descartan). Un solo temporizador atiende todas las sesiones y las que no tienen mensajes nuevos no se abren. Si un endpoint falla (error de red, 5xx o 429) se reintenta solo ese endpoint; los demás siguen entregando sin esperar. Un 4xx descarta ese mensaje.
 
 **Despertar un bot de Orca (local, sin webhook):** define `ORCA_NOTIFY_BOT=Tito` y cada `ORCA_NOTIFY_INTERVAL_SEC` segundos (60 por defecto) los mensajes entrantes nuevos se agrupan en un `orca orchestration send --to bot:Tito --type handoff`. `ORCA_NOTIFY_CHAT_ID` (de `orca bot chats`) lo envía a ese chat del bot en vez de su Home Chat; Orca rechaza enviar desde el mismo chat destino, así que el MCP que corre dentro de ese chat no avisa: hace falta otro chat del bot (p. ej. su Home Chat) con el MCP abierto. Si un envío falla, el proceso suelta el lock y el siguiente MCP reenvía desde donde quedó el último aviso entregado (`orca-notify-state.json` en el store), sin perder mensajes de hasta 10 minutos. `ORCA_NOTIFY_CHATS` (JIDs o nombres separados por comas) limita los chats y `ORCA_NOTIFY_SESSIONS` (nombres de sesión separados por comas, p. ej. `empresa`) limita las cuentas; sin ella avisan todas. Cada mensaje del aviso indica su `session=<nombre>` para pasarla a las herramientas. Como Orca arranca el MCP sin variables de entorno, también se leen de `whatsapp-mcp-bun/.env.local` (ignorado por git). Solo un proceso MCP notifica (lock `orca-notify.lock` en el store); sin el servicio fijo (ver abajo) solo avisa mientras alguna sesión de Orca mantenga vivo el MCP.
 
@@ -71,10 +77,10 @@ Elige el modo de aviso según la instalación; el servicio puede usar uno o los 
 
 | Modo | Cuándo | Variables |
 | --- | --- | --- |
-| Webhook | Hay un endpoint HTTP que recibe los mensajes (p. ej. instalaciones con Orca que exponen webhooks) | `WEBHOOK_URL`, opcional `WEBHOOK_URL_<SESION>` por sesión |
+| Webhook | Hay un endpoint HTTP que recibe los mensajes (p. ej. instalaciones con Orca que exponen webhooks) | Por sesión con `sessions(action="set_webhook")`; `WEBHOOK_URL` como respaldo global |
 | Aviso local a Orca | No hay webhook disponible; el bot de Orca corre en la misma máquina con el CLI `orca` | `ORCA_NOTIFY_BOT`, opcionales `ORCA_NOTIFY_CHAT_ID`, `ORCA_NOTIFY_SESSIONS`, `ORCA_NOTIFY_CHATS`, `ORCA_NOTIFY_INTERVAL_SEC` |
 
-Ambos modos guardan su progreso en el store (`webhook-state.json`, `orca-notify-state.json`) y usan un lock (`webhook.lock`, `orca-notify.lock`), así que tras un reinicio continúan donde quedaron. Tras cambiar `.env.local`, reinicia el servicio (`systemctl --user restart whatsapp-mcp`) y los chats que ya tenían el MCP abierto. Detalles, servicio de sistema y desinstalación: [docs/INSTALL.md](docs/INSTALL.md#servicio-fijo-systemd).
+Ambos modos guardan su progreso en el store (`webhook-state.json`, `orca-notify-state.json`) y usan un lock (`webhook.lock`, `orca-notify.lock`), así que tras un reinicio continúan donde quedaron. Los webhooks por sesión se aplican sin reiniciar; tras cambiar `.env.local`, reinicia el servicio (`systemctl --user restart whatsapp-mcp`) y los chats que ya tenían el MCP abierto. Detalles, servicio de sistema y desinstalación: [docs/INSTALL.md](docs/INSTALL.md#servicio-fijo-systemd).
 
 **Hooks nativos en tiempo real desde `whatsapp-bridge` (comando local + webhook HTTP + herramienta MCP `hook_action`):** el puente Go dispara eventos en tiempo real únicamente en mensajes entrantes en vivo (nunca durante `HistorySync`) en todas las sesiones activas, con debounce/agrupación por chat (`debounce_ms`), filtros anti-ruido por defecto (`ignore_from_me`, `ignore_status_broadcast`, `ignore_newsletters`, `ignore_groups` con lista VIP `allow_groups`, `allow_chats`, `deny_chats`, `only_mentions` y `keywords`), reintentos con firma HMAC-SHA256 para webhooks y comando local sin Orca Cloud usando [`examples/orca-notify-hook.ts`](examples/orca-notify-hook.ts) (requiere `WHATSAPP_BRIDGE_ALLOW_COMMAND_HOOKS=1`). Ver guía completa y ejemplos en [docs/HOOKS.md](docs/HOOKS.md).
 
