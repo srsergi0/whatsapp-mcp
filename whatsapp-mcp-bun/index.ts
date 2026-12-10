@@ -13,7 +13,7 @@ import { actionOutput } from './action-output';
 import { startHttpServer } from './http';
 import { clearSessionsRegistryCache, resolveSessionStoreDir } from './sessions';
 import { isServiceMode, loadLocalEnv, startWebhook } from './webhook';
-import { clearSessionWebhook, describeWebhook, maskWebhookUrl, validateWebhookUrl, writeSessionWebhook } from './session-webhook';
+import { clearSessionWebhook, describeWebhook, maskWebhookUrl, normalizeGroupJids, validateWebhookUrl, writeSessionWebhook, writeWebhookOptions } from './session-webhook';
 import { performUpdate, readInstalledVersion, readUpdateState, scheduleAutoUpdate } from './updater';
 
 function createMcpServer() {
@@ -91,15 +91,24 @@ function createMcpServer() {
 
   register(
     'sessions',
-    'Manage multiple simultaneous WhatsApp accounts sharing one bridge process (list, create, set_default, remove) and each session\'s incoming-message webhook (webhook, set_webhook, clear_webhook). The webhook URL is stored with the session and applied by the notifier service without restart; responses only show it masked.',
+    'Manage multiple simultaneous WhatsApp accounts sharing one bridge process (list, create, set_default, remove) and each session\'s incoming-message webhook (webhook, set_webhook, clear_webhook, set_webhook_options). The webhook URL and its options (include_from_me, ignore_groups, allow_groups) are stored with the session and applied by the notifier service without restart; responses only show the URL masked.',
     z.object({
-      action: z.enum(['list', 'create', 'set_default', 'remove', 'webhook', 'set_webhook', 'clear_webhook']).default('list'),
+      action: z.enum(['list', 'create', 'set_default', 'remove', 'webhook', 'set_webhook', 'clear_webhook', 'set_webhook_options']).default('list'),
       name: z.string().trim().min(1).optional().describe('Session name (e.g. "trabajo", "personal2"). Required for create, set_default, remove; for the webhook actions it defaults to the default session.'),
       set_default: z.boolean().default(false).describe('For create: make the new session the default.'),
       delete_data: z.boolean().default(false).describe('For remove: also delete the session store directory on disk.'),
       webhook_url: z.string().trim().min(1).optional().describe('For set_webhook (required) or create (optional): http(s) URL that receives each new incoming message of this session as a JSON POST.'),
+      include_from_me: z.boolean().optional().describe('For set_webhook / set_webhook_options: also deliver messages the owner sends from their own phone (payload is_from_me=true). Messages sent through this MCP/bridge are never delivered. Default false.'),
+      ignore_groups: z.boolean().optional().describe('For set_webhook / set_webhook_options: do not deliver group messages (except allow_groups). Default false.'),
+      allow_groups: z.array(z.string().trim().min(1)).optional().describe('For set_webhook / set_webhook_options: group JIDs (…@g.us) delivered even with ignore_groups=true. Replaces the current list; [] clears it.'),
     }),
-    async ({ action, name, set_default, delete_data, webhook_url }) => {
+    async ({ action, name, set_default, delete_data, webhook_url, include_from_me, ignore_groups, allow_groups }) => {
+      const optionPatch = { include_from_me, ignore_groups, allow_groups };
+      const hasOptions = Object.values(optionPatch).some(v => v !== undefined);
+      if (hasOptions && !['set_webhook', 'set_webhook_options'].includes(action)) {
+        throw new Error('include_from_me / ignore_groups / allow_groups only apply to set_webhook or set_webhook_options.');
+      }
+      if (allow_groups) normalizeGroupJids(allow_groups); // fail before writing anything
       if (action === 'list') {
         const res = await bridge('action', { action: 'list_sessions' });
         clearSessionsRegistryCache();
@@ -120,7 +129,15 @@ function createMcpServer() {
       }
       if (action === 'set_webhook') {
         if (!webhook_url) throw new Error('webhook_url is required for set_webhook.');
+        if (hasOptions) { clearSessionsRegistryCache(); writeWebhookOptions(resolveSessionStoreDir(name).dir, optionPatch); }
         return setWebhook(name, webhook_url);
+      }
+      if (action === 'set_webhook_options') {
+        if (!hasOptions) throw new Error('set_webhook_options needs include_from_me, ignore_groups and/or allow_groups.');
+        clearSessionsRegistryCache();
+        const { session, dir } = resolveSessionStoreDir(name);
+        writeWebhookOptions(dir, optionPatch);
+        return { session, webhook: webhookInfo(session) };
       }
       if (action === 'clear_webhook') {
         clearSessionsRegistryCache();

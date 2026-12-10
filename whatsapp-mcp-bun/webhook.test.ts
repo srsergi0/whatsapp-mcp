@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { acquireLock, releaseLock, buildOrcaBody, buildWebhookPayload, chatFilter, collectSince, deliverPending, isServiceMode, loadLocalEnv, notifyAllowed, readMarks, readWebhookState, sessionFilter, webhookEnvKey, webhookRouteFor, writeWebhookState } from './webhook';
-import { clearSessionWebhook, describeWebhook, maskWebhookUrl, readSessionWebhook, validateWebhookUrl, writeSessionWebhook } from './session-webhook';
+import { clearSessionWebhook, DEFAULT_WEBHOOK_OPTIONS, describeWebhook, groupAllowed, maskWebhookUrl, readSessionWebhook, readWebhookOptions, validateWebhookUrl, writeSessionWebhook, writeWebhookOptions } from './session-webhook';
 
 test('buildWebhookPayload maps a messages.db row to the webhook JSON', () => {
   const row = {
@@ -14,7 +14,7 @@ test('buildWebhookPayload maps a messages.db row to the webhook JSON', () => {
   expect(buildWebhookPayload(row, 'Ana', 'empresa')).toEqual({
     chat_jid: '120363000000000000@g.us', chat_name: 'Equipo',
     sender: '51999999999@s.whatsapp.net', sender_name: 'Ana',
-    timestamp: '2026-12-04T15:15:30.123Z', text: 'hola', is_group: true, message_id: 'ABC123', session: 'empresa',
+    timestamp: '2026-12-04T15:15:30.123Z', text: 'hola', is_group: true, message_id: 'ABC123', session: 'empresa', is_from_me: false,
   });
   const media = buildWebhookPayload({ ...row, chat_jid: '51999999999@s.whatsapp.net', content: '', media_type: 'image', chat_name: null });
   expect(media).toMatchObject({ text: '[image]', is_group: false, chat_name: '', sender_name: '' });
@@ -25,8 +25,8 @@ test('buildOrcaBody renders one compact line per message', () => {
   const d = new Date(ts);
   const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   const body = buildOrcaBody([
-    { chat_jid: '120363@g.us', chat_name: 'Equipo', sender: '519@s.whatsapp.net', sender_name: 'Ana', timestamp: ts, text: 'hola', is_group: true, message_id: 'A', session: 'empresa' },
-    { chat_jid: '518@s.whatsapp.net', chat_name: '', sender: '518@s.whatsapp.net', sender_name: '', timestamp: ts, text: 'x'.repeat(600), is_group: false, message_id: 'B', session: '' },
+    { chat_jid: '120363@g.us', chat_name: 'Equipo', sender: '519@s.whatsapp.net', sender_name: 'Ana', timestamp: ts, text: 'hola', is_group: true, message_id: 'A', session: 'empresa', is_from_me: false },
+    { chat_jid: '518@s.whatsapp.net', chat_name: '', sender: '518@s.whatsapp.net', sender_name: '', timestamp: ts, text: 'x'.repeat(600), is_group: false, message_id: 'B', session: '', is_from_me: false },
   ]);
   const [first, second] = body.split('\n');
   expect(first).toBe(`[${hhmm}] Equipo / Ana: hola (120363@g.us, session=empresa)`);
@@ -176,7 +176,7 @@ test('session webhook config: stored 600 next to the session, masked when shown,
     expect(statSync(join(def, 'webhook.json')).mode & 0o777).toBe(0o600);
     expect(webhookRouteFor('default', def, env)).toEqual({ url: 'https://hooks.example.com/hooks/wh_abc123/s3cr3tKey', source: 'session' });
     const shown = describeWebhook('default', def, env);
-    expect(shown).toEqual({ configured: true, url: 'https://hooks.example.com/…/wh_abc123/…', source: 'session' });
+    expect(shown).toEqual({ configured: true, url: 'https://hooks.example.com/…/wh_abc123/…', source: 'session', options: DEFAULT_WEBHOOK_OPTIONS });
     expect(JSON.stringify(shown)).not.toContain('s3cr3t');
 
     // a change is picked up without restart (mtime/size cache)
@@ -185,7 +185,7 @@ test('session webhook config: stored 600 next to the session, masked when shown,
     expect(clearSessionWebhook(def)).toBe(true);
     expect(clearSessionWebhook(def)).toBe(false);
     expect(webhookRouteFor('default', def, env)?.source).toBe('global');
-    expect(describeWebhook('empresa', emp, {})).toEqual({ configured: false });
+    expect(describeWebhook('empresa', emp, {})).toEqual({ configured: false, options: DEFAULT_WEBHOOK_OPTIONS });
 
     writeFileSync(join(emp, 'webhook.json'), 'not json');
     expect(readSessionWebhook(emp)).toBeUndefined();
@@ -270,3 +270,83 @@ test('deliverPending: per-session URLs, a down endpoint does not block the other
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('webhook options: stored with the session, kept across URL changes, validated', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'webhook-opts-'));
+  try {
+    expect(readWebhookOptions(dir)).toEqual(DEFAULT_WEBHOOK_OPTIONS);
+    writeSessionWebhook(dir, 'https://h.example/wh_1');
+    expect(writeWebhookOptions(dir, { include_from_me: true, ignore_groups: true, allow_groups: [' 120363432459273334@G.US '] }))
+      .toEqual({ include_from_me: true, ignore_groups: true, allow_groups: ['120363432459273334@g.us'] });
+    writeSessionWebhook(dir, 'https://h.example/wh_2'); // URL change keeps options
+    expect(readWebhookOptions(dir).include_from_me).toBe(true);
+    expect(readSessionWebhook(dir)).toBe('https://h.example/wh_2');
+    expect(writeWebhookOptions(dir, { ignore_groups: false }).allow_groups).toEqual(['120363432459273334@g.us']); // partial patch
+    expect(statSync(join(dir, 'webhook.json')).mode & 0o777).toBe(0o600);
+    expect(() => writeWebhookOptions(dir, { allow_groups: ['51999@s.whatsapp.net'] })).toThrow(/@g.us/);
+    expect(clearSessionWebhook(dir)).toBe(true); // URL gone, options stay
+    expect(readSessionWebhook(dir)).toBeUndefined();
+    expect(readWebhookOptions(dir).include_from_me).toBe(true);
+    writeWebhookOptions(dir, { include_from_me: false, allow_groups: [] }); // back to defaults: file removed
+    expect(readWebhookOptions(dir)).toEqual(DEFAULT_WEBHOOK_OPTIONS);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('groupAllowed: ignore_groups drops groups except allow_groups; direct chats always pass', () => {
+  const opts = { include_from_me: false, ignore_groups: true, allow_groups: ['120363432459273334@g.us'] };
+  expect(groupAllowed(DEFAULT_WEBHOOK_OPTIONS, '1@g.us')).toBe(true);
+  expect(groupAllowed(opts, '1@g.us')).toBe(false);
+  expect(groupAllowed(opts, '120363432459273334@g.us')).toBe(true);
+  expect(groupAllowed(opts, '51999@s.whatsapp.net')).toBe(true);
+});
+
+test('deliverPending: include_from_me sends the owner\'s messages (is_from_me) but never the bridge\'s; group filter', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'webhook-fromme-'));
+  const db = new Database(join(dir, 'messages.db'));
+  db.run('CREATE TABLE messages (id TEXT, chat_jid TEXT, sender TEXT, content TEXT, timestamp TEXT, media_type TEXT, is_from_me INTEGER)');
+  db.run('CREATE TABLE chats (jid TEXT, name TEXT)');
+  const add = (id: string, fromMe = 0, chat = '51@s.whatsapp.net') =>
+    db.run('INSERT INTO messages VALUES (?, ?, ?, ?, ?, NULL, ?)', [id, chat, '51', id, new Date().toISOString(), fromMe]);
+  const dirs: [string, string][] = [['default', dir]];
+  const posted: { message_id: string; is_from_me: boolean }[] = [];
+  const post = async (_t: string, p: { message_id: string; is_from_me: boolean }) => { posted.push({ message_id: p.message_id, is_from_me: p.is_from_me }); return true; };
+  const state = readWebhookState(join(dir, 'state.json'));
+  let options = { ...DEFAULT_WEBHOOK_OPTIONS };
+  const run = () => deliverPending(dirs, state, () => 'U', post, Date.now(), () => options);
+  try {
+    add('seed'); await run();
+    // default: own messages are not delivered
+    add('in1'); add('phone1', 1);
+    await run();
+    expect(posted).toEqual([{ message_id: 'in1', is_from_me: false }]);
+
+    // old bridge without api_sent: own messages all come through
+    options = { ...options, include_from_me: true };
+    add('phone2', 1);
+    await run();
+    expect(posted.at(-1)).toEqual({ message_id: 'phone2', is_from_me: true });
+
+    // bridge marks what it sent through its API: those are excluded, the owner's phone messages are not
+    db.run('CREATE TABLE api_sent (id TEXT, chat_jid TEXT, sent_at TEXT, PRIMARY KEY (id, chat_jid))');
+    db.run("INSERT INTO api_sent VALUES ('bot1', '51@s.whatsapp.net', '')");
+    add('bot1', 1); add('phone3', 1); add('in2');
+    await run();
+    expect(posted.slice(-2).map(p => p.message_id)).toEqual(['phone3', 'in2']);
+
+    // ignore_groups with an allowed group
+    options = { ...options, ignore_groups: true, allow_groups: ['120363432459273334@g.us'] };
+    add('g1', 0, '1203630000@g.us'); add('g2', 0, '120363432459273334@g.us'); add('dm', 0);
+    await run();
+    expect(posted.slice(-2).map(p => p.message_id)).toEqual(['g2', 'dm']);
+    expect(state.marks[dir]).toBe(maxRow(db)); // filtered rows are skipped, not retried
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function maxRow(db: Database) {
+  return db.query<{ m: number }, []>('SELECT MAX(rowid) AS m FROM messages').get()!.m;
+}

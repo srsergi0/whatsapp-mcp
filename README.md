@@ -40,10 +40,10 @@ cd whatsapp-mcp-bun && bun run start:http   # equivale a: bun index.ts --http
 - **Autenticación:** cada petición necesita la cabecera `Authorization: Bearer <token>`, con el token de `whatsapp-bridge/store/mcp-token` (se crea en el primer arranque). Sin ella responde `401`.
 - Sin `--http` el MCP sigue funcionando por stdio como siempre.
 
-**Webhook opcional de mensajes entrantes:** cada mensaje nuevo recibido (no los tuyos ni el historial antiguo) se envía por `POST` como JSON:
+**Webhook opcional de mensajes entrantes:** cada mensaje nuevo recibido (por defecto no los tuyos, ni el historial antiguo) se envía por `POST` como JSON:
 
 ```json
-{"chat_jid":"…@s.whatsapp.net","chat_name":"Ana","sender":"…@s.whatsapp.net","sender_name":"Ana","timestamp":"2026-12-04T14:08:22.125Z","text":"hola","is_group":false,"message_id":"3EB0…","session":"default"}
+{"chat_jid":"…@s.whatsapp.net","chat_name":"Ana","sender":"…@s.whatsapp.net","sender_name":"Ana","timestamp":"2026-12-04T14:08:22.125Z","text":"hola","is_group":false,"message_id":"3EB0…","session":"default","is_from_me":false}
 ```
 
 **Un webhook por sesión, configurado desde el MCP:** la URL es parte de la configuración de cada sesión y se guarda junto a ella (`webhook.json`, permisos `600`, en el directorio de la sesión del store). Sirve para cualquier número de sesiones sin tocar `.env.local`:
@@ -55,7 +55,15 @@ sessions(action="clear_webhook", name="empresa")                          # quit
 sessions(action="list")                                                   # cada sesión con su webhook
 sessions(action="create", name="tienda", webhook_url="https://…")         # al crear
 session_pair(session="tienda", phone="519…", webhook_url="https://…")     # al emparejar
+sessions(action="set_webhook_options", name="empresa", include_from_me=true,
+         ignore_groups=true, allow_groups=["120363…@g.us"])               # opciones de entrega
 ```
+
+Opciones por sesión (en el mismo `webhook.json`; por defecto todas apagadas, que es el comportamiento de siempre; también se pueden pasar en `set_webhook`, y cambiar la URL o quitarla no las toca):
+
+- `include_from_me`: entrega también los mensajes que el dueño escribe desde su propio teléfono, con `"is_from_me": true` en el payload (los recibidos llevan `false`). Los que envía el propio MCP/bot nunca se entregan: el puente los marca al enviarlos (tabla `api_sent` de `messages.db`). Con un puente anterior a esa marca no se pueden distinguir y llegarían también los del bot.
+- `ignore_groups`: no entrega mensajes de grupos…
+- `allow_groups`: …salvo los de estos JIDs de grupo (`…@g.us`). La lista se reemplaza entera; `[]` la vacía.
 
 Las respuestas y los logs solo muestran la URL enmascarada (esquema, host y el id `wh_…` si lo hay; p. ej. `https://hooks.example.com/…/wh_ab12/…`), nunca la ruta completa ni la clave. El servicio aplica los cambios en el siguiente ciclo (≈2 s), sin reiniciar. Orden de prioridad por sesión: su `webhook.json` → `WEBHOOK_URL_<SESION>` en `.env.local` (**obsoleto**, solo compatibilidad; muévelo con `set_webhook`) → `WEBHOOK_URL` como respaldo global; si no hay ninguno, esa sesión no envía.
 

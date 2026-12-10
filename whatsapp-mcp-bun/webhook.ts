@@ -4,14 +4,14 @@ import { join } from 'node:path';
 import { storeDir } from './bridge';
 import { readContacts } from './contacts';
 import { readSessionsRegistry } from './sessions';
-import { maskWebhookUrl, webhookRouteFor } from './session-webhook';
+import { DEFAULT_WEBHOOK_OPTIONS, groupAllowed, maskWebhookUrl, readWebhookOptions, type WebhookOptions, webhookRouteFor } from './session-webhook';
 
 export { webhookEnvKey, webhookRouteFor } from './session-webhook';
 
 const POLL_MS = 2_000;
 const MAX_AGE_MS = 10 * 60 * 1000; // skip history-sync backfill of old messages
 
-type Row = { rowid: number; id: string; chat_jid: string; sender: string | null; content: string | null; timestamp: string; media_type: string | null; chat_name: string | null };
+type Row = { rowid: number; id: string; chat_jid: string; sender: string | null; content: string | null; timestamp: string; media_type: string | null; chat_name: string | null; is_from_me?: number | boolean | null };
 
 export function buildWebhookPayload(row: Row, senderName?: string, session = '') {
   const sender = row.sender && !row.sender.includes('@') ? `${row.sender}@s.whatsapp.net` : (row.sender ?? '');
@@ -25,6 +25,7 @@ export function buildWebhookPayload(row: Row, senderName?: string, session = '')
     is_group: row.chat_jid.endsWith('@g.us'),
     message_id: row.id,
     session,
+    is_from_me: Boolean(row.is_from_me),
   };
 }
 
@@ -114,11 +115,19 @@ function maxRowid(db: Database) {
   return db.query<{ m: number | null }, []>('SELECT MAX(rowid) AS m FROM messages').get()?.m ?? 0;
 }
 
-function incomingAfter(db: Database, rowid: number) {
+// Rows after `rowid`. Only messages from others unless includeFromMe; even then, messages the bridge sent
+// through its API (the bot/MCP, recorded in api_sent) are left out: only what the owner typed is added.
+// A bridge older than api_sent has no such table, so there the bot's messages would also come through.
+export function incomingAfter(db: Database, rowid: number, includeFromMe = false) {
+  const hasApiSent = includeFromMe
+    && !!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'api_sent'").get();
+  const fromMe = !includeFromMe ? 'AND m.is_from_me = 0'
+    : hasApiSent ? 'AND NOT (m.is_from_me = 1 AND EXISTS (SELECT 1 FROM api_sent a WHERE a.id = m.id AND a.chat_jid = m.chat_jid))'
+    : '';
   return db.query<Row, [number]>(`
-    SELECT m.rowid, m.id, m.chat_jid, m.sender, m.content, m.timestamp, m.media_type, c.name AS chat_name
+    SELECT m.rowid, m.id, m.chat_jid, m.sender, m.content, m.timestamp, m.media_type, m.is_from_me, c.name AS chat_name
     FROM messages m LEFT JOIN chats c ON c.jid = m.chat_jid
-    WHERE m.rowid > ? AND m.is_from_me = 0 ORDER BY m.rowid
+    WHERE m.rowid > ? ${fromMe} ORDER BY m.rowid
   `).all(rowid);
 }
 
@@ -188,7 +197,7 @@ export function writeWebhookState(path: string, state: WebhookState) {
 const SENT_KEEP = 2_000;
 
 // Delivers incoming rows past each dir's mark, in order, each session to its own target URL (see webhookRouteFor).
-// The mark advances only past rows that were delivered (or skipped as stale/duplicate), so a failed POST is
+// The mark advances only past rows that were delivered (or skipped as stale/duplicate/filtered group), so a failed POST is
 // retried next tick and a restart neither loses nor resends messages. Each target runs on its own: a failing
 // endpoint stops only its sessions, the others keep going. `route` returns undefined to skip a session
 // (no URL, or its target is backing off). `sent` dedups edits (INSERT OR REPLACE gives them a new rowid).
@@ -197,6 +206,7 @@ export async function deliverPending(
   dirs: [string, string][], state: WebhookState,
   route: (session: string) => string | undefined,
   post: (target: string, p: Payload) => Promise<boolean>, now = Date.now(),
+  optionsFor: (session: string, dir: string) => WebhookOptions = () => DEFAULT_WEBHOOK_OPTIONS,
 ): Promise<Record<string, boolean>> {
   const sent = new Set(state.sent);
   const byTarget = new Map<string, [string, string][]>();
@@ -209,11 +219,12 @@ export async function deliverPending(
     for (const [session, dir] of list) {
       const path = join(dir, 'messages.db');
       if (!existsSync(path)) continue;
+      const options = optionsFor(session, dir);
       const db = new Database(path, { readonly: true });
       let rows: Row[];
       try {
         if (state.marks[dir] === undefined) { state.marks[dir] = maxRowid(db); continue; }
-        rows = incomingAfter(db, state.marks[dir]);
+        rows = incomingAfter(db, state.marks[dir], options.include_from_me);
       } finally {
         db.close();
       }
@@ -221,7 +232,7 @@ export async function deliverPending(
       const contacts = readContacts(dir);
       for (const row of rows) {
         const key = `${dir}\0${row.chat_jid}\0${row.id}`;
-        if (!sent.has(key) && now - new Date(row.timestamp).getTime() <= MAX_AGE_MS) {
+        if (!sent.has(key) && now - new Date(row.timestamp).getTime() <= MAX_AGE_MS && groupAllowed(options, row.chat_jid)) {
           const payload = buildWebhookPayload(row, undefined, session);
           payload.sender_name = contacts.name(payload.sender) ?? '';
           if (!await post(target, payload)) return false;
@@ -320,7 +331,7 @@ export function startWebhook({ service = isServiceMode() } = {}) {
     });
     if (!pending.length) return;
     const state = readWebhookState(statePath);
-    const results = await deliverPending(pending, state, s => routes.get(s), postWebhook);
+    const results = await deliverPending(pending, state, s => routes.get(s), postWebhook, Date.now(), (_s, dir) => readWebhookOptions(dir));
     writeWebhookState(statePath, state);
     for (const [url, ok] of Object.entries(results)) {
       if (ok) backoffUntil.delete(url); else backoffUntil.set(url, Date.now() + 10_000);

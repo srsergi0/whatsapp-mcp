@@ -118,6 +118,15 @@ func NewMessageStoreAt(dir string) (*MessageStore, error) {
 		CREATE INDEX IF NOT EXISTS messages_chat_timestamp ON messages(chat_jid, timestamp);
 		CREATE INDEX IF NOT EXISTS messages_short_id ON messages(substr(id, -8) COLLATE NOCASE, chat_jid);
 
+		-- Messages this bridge sent through its API (the bot/MCP), as opposed to the owner's own phone.
+		-- Separate from messages so INSERT OR REPLACE of a message never drops the mark.
+		CREATE TABLE IF NOT EXISTS api_sent (
+			id TEXT,
+			chat_jid TEXT,
+			sent_at TIMESTAMP,
+			PRIMARY KEY (id, chat_jid)
+		);
+
 		CREATE TABLE IF NOT EXISTS sticker_audio (
 			message_id TEXT,
 			chat_jid TEXT,
@@ -222,6 +231,8 @@ func storeOutgoingMessage(client *whatsmeow.Client, messageStore *MessageStore, 
 	if mediaType != "" && overrideFilename != "" {
 		filename = sanitizeFilename(overrideFilename)
 	}
+	// Mark before storing, so a reader never sees the row without its mark.
+	_ = messageStore.MarkAPISent(msgID, chatStr, ts)
 	_ = messageStore.StoreMessage(msgID, chatStr, sender, content, ts, true, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength)
 	if afn, aurl, amk, asha, aenc, alen, asecs, ok := extractStickerAudioInfo(msg); ok {
 		_ = messageStore.StoreStickerAudio(msgID, chatStr, afn, aurl, amk, asha, aenc, alen, asecs)
@@ -229,6 +240,13 @@ func storeOutgoingMessage(client *whatsmeow.Client, messageStore *MessageStore, 
 	if qID, qSender, qText, ok := extractQuoteInfo(msg); ok {
 		_ = messageStore.StoreQuote(msgID, chatStr, qID, qSender, qText)
 	}
+}
+
+// MarkAPISent records that the bridge itself sent this message (via its API), so consumers such as
+// the webhook can tell bot messages apart from the ones the owner types on the phone.
+func (store *MessageStore) MarkAPISent(id, chatJID string, ts time.Time) error {
+	_, err := store.db.Exec(`INSERT OR IGNORE INTO api_sent (id, chat_jid, sent_at) VALUES (?, ?, ?)`, id, chatJID, ts)
+	return err
 }
 
 // Store a message in the database
