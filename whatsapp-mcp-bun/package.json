@@ -9,6 +9,7 @@
   "scripts": {
     "start": "bun index.ts",
     "start:http": "bun index.ts --http",
+    "start:service": "bun index.ts --service",
     "update": "bun updater.ts",
     "test": "bun test"
   },

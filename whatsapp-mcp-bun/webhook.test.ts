@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Database } from 'bun:sqlite';
-import { acquireLock, releaseLock, buildOrcaBody, buildWebhookPayload, chatFilter, collectSince, loadLocalEnv, readMarks, sessionFilter } from './webhook';
+import { acquireLock, releaseLock, buildOrcaBody, buildWebhookPayload, chatFilter, collectSince, deliverPending, isServiceMode, loadLocalEnv, notifyAllowed, readMarks, readWebhookState, sessionFilter, writeWebhookState } from './webhook';
 
 test('buildWebhookPayload maps a messages.db row to the webhook JSON', () => {
   const row = {
@@ -100,6 +100,59 @@ test('collectSince starts at the newest row, then returns only new incoming rows
     // a failed send keeps the old marks, so the next holder gets the same rows again
     expect(collectSince([['empresa', dir]], { [dir]: 1 }, all).map(p => p.message_id)).toEqual(['new']);
     expect(collectSince([['empresa', dir]], { [dir]: 1 }, s => s !== 'empresa')).toEqual([]);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('notifyAllowed: NOTIFY_ONLY_SERVICE keeps chat MCPs quiet, the --service process always sends', () => {
+  expect(isServiceMode(['bun', 'index.ts', '--service'])).toBe(true);
+  expect(isServiceMode(['bun', 'index.ts'])).toBe(false);
+  expect(notifyAllowed({}, false)).toBe(true); // legacy: any process (one at a time via lock)
+  expect(notifyAllowed({ NOTIFY_ONLY_SERVICE: '0' }, false)).toBe(true);
+  expect(notifyAllowed({ NOTIFY_ONLY_SERVICE: '1' }, false)).toBe(false);
+  expect(notifyAllowed({ NOTIFY_ONLY_SERVICE: 'true' }, true)).toBe(true);
+});
+
+test('deliverPending resumes from persisted state: no loss on failure, no resend after restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'webhook-state-'));
+  const db = new Database(join(dir, 'messages.db'));
+  db.run('CREATE TABLE messages (id TEXT, chat_jid TEXT, sender TEXT, content TEXT, timestamp TEXT, media_type TEXT, is_from_me INTEGER)');
+  db.run('CREATE TABLE chats (jid TEXT, name TEXT)');
+  const add = (id: string, fromMe = 0) =>
+    db.run('INSERT INTO messages VALUES (?, ?, ?, ?, ?, NULL, ?)', [id, '51@s.whatsapp.net', '51', id, new Date().toISOString(), fromMe]);
+  const statePath = join(dir, 'webhook-state.json');
+  const dirs: [string, string][] = [['default', dir]];
+  const posted: string[] = [];
+  const ok = async (p: { message_id: string }) => { posted.push(p.message_id); return true; };
+  try {
+    add('old');
+    let state = readWebhookState(statePath);
+    expect(await deliverPending(dirs, state, ok)).toBe(true); // first sight: no backfill
+    writeWebhookState(statePath, state);
+    expect(posted).toEqual([]);
+
+    add('a'); add('mine', 1); add('b'); add('c');
+    state = readWebhookState(statePath);
+    // endpoint fails on 'b': 'a' is delivered, mark stops before 'b'
+    expect(await deliverPending(dirs, state, async p => p.message_id !== 'b' && ok(p))).toBe(false);
+    writeWebhookState(statePath, state);
+    expect(posted).toEqual(['a']);
+    expect(state.marks[dir]).toBe(2); // row 3 is our own message, not selected
+
+    // "restart": a fresh read of the state retries 'b' and 'c' only
+    state = readWebhookState(statePath);
+    expect(await deliverPending(dirs, state, ok)).toBe(true);
+    writeWebhookState(statePath, state);
+    expect(posted).toEqual(['a', 'b', 'c']);
+
+    // an edit re-inserts 'c' with a new rowid: not resent
+    db.run("DELETE FROM messages WHERE id = 'c'"); add('c');
+    state = readWebhookState(statePath);
+    expect(await deliverPending(dirs, state, ok)).toBe(true);
+    expect(posted).toEqual(['a', 'b', 'c']);
+    expect(readWebhookState(join(dir, 'missing.json'))).toEqual({ marks: {}, sent: [] });
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });

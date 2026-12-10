@@ -1,0 +1,21 @@
+# Plantilla de unidad systemd para el MCP en modo servicio (avisos de WhatsApp siempre activos).
+# La rellena scripts/install-service.sh; no la copies a mano sin sustituir los @MARCADORES@.
+[Unit]
+Description=WhatsApp MCP en modo servicio (webhook / aviso a Orca)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@REPO@/whatsapp-mcp-bun
+ExecStart=@BUN@ @REPO@/whatsapp-mcp-bun/index.ts --service@EXTRA_ARGS@
+Environment=PATH=@PATH@
+@USER_LINE@Restart=always
+RestartSec=5
+# Solo se detiene el proceso Bun: el puente Go (puerto 8080) que haya arrancado sigue vivo
+# entre reinicios, así no se cortan las sesiones de WhatsApp.
+KillMode=process
+TimeoutStopSec=15
+
+[Install]
+WantedBy=@WANTED_BY@

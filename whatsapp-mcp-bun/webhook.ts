@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { storeDir } from './bridge';
 import { readContacts } from './contacts';
@@ -152,60 +152,129 @@ export function collectSince(dirs: [string, string][], marks: Marks, keep: (sess
   return items;
 }
 
-// Polls each session's messages.db for new incoming rows; POSTs them to WEBHOOK_URL
-// and/or batches them into an `orca orchestration send` to bot ORCA_NOTIFY_BOT.
-export function startWebhook() {
-  loadLocalEnv();
-  const url = process.env.WEBHOOK_URL;
-  const bot = process.env.ORCA_NOTIFY_BOT;
-  if (bot) startOrcaNotify(bot);
-  if (!url) return;
-  const lastRowid = new Map<string, number>();
-  const sent = new Set<string>(); // INSERT OR REPLACE gives edited rows a new rowid
-  const tick = async () => {
-    for (const [session, dir] of sessionDirs()) {
+export function isServiceMode(argv = process.argv) {
+  return argv.includes('--service');
+}
+
+const truthy = (v?: string) => /^(1|true|yes|on)$/i.test((v ?? '').trim());
+
+// NOTIFY_ONLY_SERVICE=1 reserves both notifiers (WEBHOOK_URL and ORCA_NOTIFY_BOT) for `index.ts --service`,
+// so the stdio MCPs that Orca starts per chat (which also read .env.local) never send. Without it any
+// process may send (legacy), but still only one at a time thanks to the locks in the store.
+export function notifyAllowed(env: Record<string, string | undefined> = process.env, service = isServiceMode()) {
+  return service || !truthy(env.NOTIFY_ONLY_SERVICE);
+}
+
+export type WebhookState = { marks: Marks; sent: string[] };
+
+export function readWebhookState(path: string): WebhookState {
+  try {
+    const raw = JSON.parse(readFileSync(path, 'utf8')) as Partial<WebhookState>;
+    return { marks: raw.marks ?? {}, sent: Array.isArray(raw.sent) ? raw.sent : [] };
+  } catch {
+    return { marks: {}, sent: [] };
+  }
+}
+
+export function writeWebhookState(path: string, state: WebhookState) {
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(state));
+  renameSync(tmp, path); // atomic: a crash never leaves a half-written state
+}
+
+const SENT_KEEP = 2_000;
+
+// Delivers incoming rows past each dir's mark, in order. The mark advances only past rows that were
+// delivered (or skipped as stale/duplicate), so a failed POST is retried next tick and a restart
+// neither loses nor resends messages. `sent` dedups edits (INSERT OR REPLACE gives them a new rowid).
+export async function deliverPending(
+  dirs: [string, string][], state: WebhookState, post: (p: Payload) => Promise<boolean>, now = Date.now(),
+): Promise<boolean> {
+  const sent = new Set(state.sent);
+  try {
+    for (const [session, dir] of dirs) {
       const path = join(dir, 'messages.db');
       if (!existsSync(path)) continue;
       const db = new Database(path, { readonly: true });
       let rows: Row[];
       try {
-        if (!lastRowid.has(dir)) {
-          lastRowid.set(dir, maxRowid(db));
-          continue;
-        }
-        rows = incomingAfter(db, lastRowid.get(dir)!);
+        if (state.marks[dir] === undefined) { state.marks[dir] = maxRowid(db); continue; }
+        rows = incomingAfter(db, state.marks[dir]);
       } finally {
         db.close();
       }
       if (!rows.length) continue;
-      lastRowid.set(dir, rows[rows.length - 1].rowid);
       const contacts = readContacts(dir);
       for (const row of rows) {
         const key = `${dir}\0${row.chat_jid}\0${row.id}`;
-        if (sent.has(key) || Date.now() - new Date(row.timestamp).getTime() > MAX_AGE_MS) continue;
-        sent.add(key);
-        if (sent.size > 10_000) sent.delete(sent.values().next().value!);
-        const payload = buildWebhookPayload(row, undefined, session);
-        payload.sender_name = contacts.name(payload.sender) ?? '';
-        // Never log the URL: it may embed a secret.
-        await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(5_000),
-        }).catch(error => console.error(`Webhook POST failed: ${error instanceof Error ? error.name : 'error'}`));
+        if (!sent.has(key) && now - new Date(row.timestamp).getTime() <= MAX_AGE_MS) {
+          const payload = buildWebhookPayload(row, undefined, session);
+          payload.sender_name = contacts.name(payload.sender) ?? '';
+          if (!await post(payload)) return false;
+          sent.add(key);
+        }
+        state.marks[dir] = row.rowid;
       }
     }
-  };
+    return true;
+  } finally {
+    state.sent = [...sent].slice(-SENT_KEEP);
+  }
+}
+
+// true = delivered (or rejected for good with 4xx); false = retry later (network error, 5xx, 429).
+async function postWebhook(url: string, payload: Payload): Promise<boolean> {
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (res.ok) return true;
+    // Never log the URL: it may embed a secret.
+    console.error(`Webhook POST returned HTTP ${res.status}${res.status === 429 || res.status >= 500 ? ', will retry' : ', dropped'}`);
+    return !(res.status === 429 || res.status >= 500);
+  } catch (error) {
+    console.error(`Webhook POST failed: ${error instanceof Error ? error.name : 'error'}, will retry`);
+    return false;
+  }
+}
+
+// Polls each session's messages.db for new incoming rows; POSTs them to WEBHOOK_URL
+// and/or batches them into an `orca orchestration send` to bot ORCA_NOTIFY_BOT.
+export function startWebhook({ service = isServiceMode() } = {}) {
+  loadLocalEnv();
+  const url = process.env.WEBHOOK_URL;
+  const bot = process.env.ORCA_NOTIFY_BOT;
+  if ((url || bot) && !notifyAllowed(process.env, service)) {
+    console.error('Notifications left to the --service process (NOTIFY_ONLY_SERVICE=1)');
+    return;
+  }
+  if (bot) startOrcaNotify(bot);
+  if (!url) return;
+  // One sender per store dir; progress lives in the store so a restart or a takeover resumes where it stopped.
+  const lockPath = join(storeDir, 'webhook.lock');
+  const statePath = join(storeDir, 'webhook-state.json');
   let running = false;
+  let backoffUntil = 0;
+  let holding = false;
   const timer = setInterval(() => {
-    if (running) return;
+    if (running || Date.now() < backoffUntil) return;
+    if (!acquireLock(lockPath)) { holding = false; return; }
+    if (!holding) { holding = true; console.error('Webhook sender: this process holds webhook.lock'); }
     running = true;
-    tick().catch(error => console.error(`Webhook poll failed: ${error instanceof Error ? error.message : error}`))
+    (async () => {
+      const state = readWebhookState(statePath);
+      const ok = await deliverPending(sessionDirs(), state, p => postWebhook(url, p));
+      writeWebhookState(statePath, state);
+      if (!ok) backoffUntil = Date.now() + 10_000;
+    })()
+      .catch(error => console.error(`Webhook poll failed: ${error instanceof Error ? error.message : error}`))
       .finally(() => { running = false; });
   }, POLL_MS);
   timer.unref();
-  console.error('Webhook enabled for new incoming messages');
+  console.error(`Webhook enabled for new incoming messages${service ? ' (service mode)' : ''}`);
 }
 
 // Only the lock holder reads and sends. Progress lives in a shared marks file, so whichever

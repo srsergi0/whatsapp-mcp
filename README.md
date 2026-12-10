@@ -46,9 +46,28 @@ cd whatsapp-mcp-bun && bun run start:http   # equivale a: bun index.ts --http
 {"chat_jid":"…@s.whatsapp.net","chat_name":"Ana","sender":"…@s.whatsapp.net","sender_name":"Ana","timestamp":"2026-12-04T14:08:22.125Z","text":"hola","is_group":false,"message_id":"3EB0…","session":"default"}
 ```
 
-Sin `WEBHOOK_URL` queda desactivado. La URL nunca se escribe en los logs. Actívalo en un solo proceso (p. ej. el de `--http`): cada proceso MCP con `WEBHOOK_URL` envía su propia copia.
+Sin `WEBHOOK_URL` queda desactivado. La URL nunca se escribe en los logs. Solo un proceso envía a la vez (lock `webhook.lock` en el store) y el progreso se guarda en `webhook-state.json`, así que un reinicio no pierde ni duplica mensajes (los de más de 10 minutos se descartan). Si el endpoint falla (error de red, 5xx o 429) se reintenta; un 4xx descarta ese mensaje.
 
-**Despertar un bot de Orca (local, sin webhook):** define `ORCA_NOTIFY_BOT=Tito` y cada `ORCA_NOTIFY_INTERVAL_SEC` segundos (60 por defecto) los mensajes entrantes nuevos se agrupan en un `orca orchestration send --to bot:Tito --type handoff`. `ORCA_NOTIFY_CHAT_ID` (de `orca bot chats`) lo envía a ese chat del bot en vez de su Home Chat; Orca rechaza enviar desde el mismo chat destino, así que el MCP que corre dentro de ese chat no avisa: hace falta otro chat del bot (p. ej. su Home Chat) con el MCP abierto. Si un envío falla, el proceso suelta el lock y el siguiente MCP reenvía desde donde quedó el último aviso entregado (`orca-notify-state.json` en el store), sin perder mensajes de hasta 10 minutos. `ORCA_NOTIFY_CHATS` (JIDs o nombres separados por comas) limita los chats y `ORCA_NOTIFY_SESSIONS` (nombres de sesión separados por comas, p. ej. `empresa`) limita las cuentas; sin ella avisan todas. Cada mensaje del aviso indica su `session=<nombre>` para pasarla a las herramientas. Como Orca arranca el MCP sin variables de entorno, también se leen de `whatsapp-mcp-bun/.env.local` (ignorado por git). Solo un proceso MCP notifica (lock `orca-notify.lock` en el store), y solo mientras alguna sesión de Orca mantenga vivo el MCP.
+**Despertar un bot de Orca (local, sin webhook):** define `ORCA_NOTIFY_BOT=Tito` y cada `ORCA_NOTIFY_INTERVAL_SEC` segundos (60 por defecto) los mensajes entrantes nuevos se agrupan en un `orca orchestration send --to bot:Tito --type handoff`. `ORCA_NOTIFY_CHAT_ID` (de `orca bot chats`) lo envía a ese chat del bot en vez de su Home Chat; Orca rechaza enviar desde el mismo chat destino, así que el MCP que corre dentro de ese chat no avisa: hace falta otro chat del bot (p. ej. su Home Chat) con el MCP abierto. Si un envío falla, el proceso suelta el lock y el siguiente MCP reenvía desde donde quedó el último aviso entregado (`orca-notify-state.json` en el store), sin perder mensajes de hasta 10 minutos. `ORCA_NOTIFY_CHATS` (JIDs o nombres separados por comas) limita los chats y `ORCA_NOTIFY_SESSIONS` (nombres de sesión separados por comas, p. ej. `empresa`) limita las cuentas; sin ella avisan todas. Cada mensaje del aviso indica su `session=<nombre>` para pasarla a las herramientas. Como Orca arranca el MCP sin variables de entorno, también se leen de `whatsapp-mcp-bun/.env.local` (ignorado por git). Solo un proceso MCP notifica (lock `orca-notify.lock` en el store); sin el servicio fijo (ver abajo) solo avisa mientras alguna sesión de Orca mantenga vivo el MCP.
+
+### Servicio fijo de avisos (recomendado en servidores)
+
+Los MCP que Orca arranca en cada chat (stdio) solo viven mientras el chat está abierto. Para que los avisos lleguen siempre y desde un solo emisor, corre el MCP como servicio:
+
+```sh
+scripts/install-service.sh          # servicio systemd de usuario "whatsapp-mcp" (sin sudo, idempotente)
+```
+
+El servicio ejecuta `bun whatsapp-mcp-bun/index.ts --service`: no abre stdio ni puertos (no choca con el puente en `8080` ni con el modo HTTP `3939`; añade `--http` al instalador si también lo quieres), mantiene el puente arrancado, se reinicia solo si cae (`Restart=always`) y es el único que avisa. El instalador añade `NOTIFY_ONLY_SERVICE=1` a `whatsapp-mcp-bun/.env.local` (sin tocar el resto): con esa variable los MCP de los chats, aunque lean el mismo `.env.local`, no envían nada. Sin ella se mantiene el comportamiento anterior (cualquier proceso MCP puede avisar, uno cada vez gracias a los locks).
+
+Elige el modo de aviso según la instalación; el servicio puede usar uno o los dos a la vez, según las variables de `.env.local`:
+
+| Modo | Cuándo | Variables |
+| --- | --- | --- |
+| Webhook | Hay un endpoint HTTP que recibe los mensajes (p. ej. instalaciones con Orca que exponen webhooks) | `WEBHOOK_URL` |
+| Aviso local a Orca | No hay webhook disponible; el bot de Orca corre en la misma máquina con el CLI `orca` | `ORCA_NOTIFY_BOT`, opcionales `ORCA_NOTIFY_CHAT_ID`, `ORCA_NOTIFY_SESSIONS`, `ORCA_NOTIFY_CHATS`, `ORCA_NOTIFY_INTERVAL_SEC` |
+
+Ambos modos guardan su progreso en el store (`webhook-state.json`, `orca-notify-state.json`) y usan un lock (`webhook.lock`, `orca-notify.lock`), así que tras un reinicio continúan donde quedaron. Tras cambiar `.env.local`, reinicia el servicio (`systemctl --user restart whatsapp-mcp`) y los chats que ya tenían el MCP abierto. Detalles, servicio de sistema y desinstalación: [docs/INSTALL.md](docs/INSTALL.md#servicio-fijo-systemd).
 
 **Hooks nativos en tiempo real desde `whatsapp-bridge` (comando local + webhook HTTP + herramienta MCP `hook_action`):** el puente Go dispara eventos en tiempo real únicamente en mensajes entrantes en vivo (nunca durante `HistorySync`) en todas las sesiones activas, con debounce/agrupación por chat (`debounce_ms`), filtros anti-ruido por defecto (`ignore_from_me`, `ignore_status_broadcast`, `ignore_newsletters`, `ignore_groups` con lista VIP `allow_groups`, `allow_chats`, `deny_chats`, `only_mentions` y `keywords`), reintentos con firma HMAC-SHA256 para webhooks y comando local sin Orca Cloud usando [`examples/orca-notify-hook.ts`](examples/orca-notify-hook.ts) (requiere `WHATSAPP_BRIDGE_ALLOW_COMMAND_HOOKS=1`). Ver guía completa y ejemplos en [docs/HOOKS.md](docs/HOOKS.md).
 

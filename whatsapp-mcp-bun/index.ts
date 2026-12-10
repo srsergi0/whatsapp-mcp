@@ -3,7 +3,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { z } from 'zod';
 import catalog from './actions.json';
 import pkg from './package.json';
-import { bridge } from './bridge';
+import { bridge, ensureBridgeRunning } from './bridge';
 import { shortId } from './compact';
 import { createDirectoryTools, resolveChatRef, resolveTargetRefAsync, rewriteMentionTags, type TargetKind } from './directory';
 import { createHistoryTools, findMediaMessages, guardReply, quoteFromHistory, resolveMessageId, saveDownloadedMedia, type ReadState } from './history';
@@ -12,7 +12,7 @@ import { findActions, type Action } from './action-help';
 import { actionOutput } from './action-output';
 import { startHttpServer } from './http';
 import { clearSessionsRegistryCache, resolveSessionStoreDir } from './sessions';
-import { startWebhook } from './webhook';
+import { isServiceMode, startWebhook } from './webhook';
 import { performUpdate, readInstalledVersion, readUpdateState, scheduleAutoUpdate } from './updater';
 
 function createMcpServer() {
@@ -346,11 +346,27 @@ function createMcpServer() {
   return server;
 }
 
+// --service: long-lived notifier (systemd). No stdio; keeps the bridge up so messages keep arriving
+// with no chat open, and owns WEBHOOK_URL / ORCA_NOTIFY_BOT. Combine with --http to also serve MCP.
+const service = isServiceMode();
+
 scheduleAutoUpdate();
-startWebhook();
+startWebhook({ service });
+
+if (service) {
+  for (const signal of ['SIGTERM', 'SIGINT'] as const) process.once(signal, () => process.exit(0)); // exit hooks free the locks
+  let warned = false;
+  const keepBridge = () => ensureBridgeRunning().then(() => { warned = false; }).catch(error => {
+    if (!warned) console.error(`Service: bridge not available: ${error instanceof Error ? error.message : error}`);
+    warned = true;
+  });
+  void keepBridge();
+  setInterval(keepBridge, 60_000); // ref'd: keeps the service process alive
+  console.error('WhatsApp MCP service mode started');
+}
 
 if (process.argv.includes('--http')) {
   startHttpServer(createMcpServer);
-} else {
+} else if (!service) {
   await createMcpServer().connect(new StdioServerTransport());
 }

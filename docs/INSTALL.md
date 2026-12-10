@@ -85,6 +85,39 @@ Si prefieres compilar tú mismo o usas una arquitectura sin binario publicado, n
   .\scripts\install.ps1 -FromSource
   ```
 
+## Servicio fijo (systemd)
+
+Para recibir avisos de mensajes entrantes aunque no haya ningún chat abierto, y desde un único emisor, instala el MCP como servicio en Linux:
+
+```sh
+scripts/install-service.sh               # servicio de usuario (recomendado, sin sudo)
+scripts/install-service.sh --http        # además sirve MCP por HTTP en 127.0.0.1:3939
+scripts/install-service.sh --system      # servicio de sistema en /etc/systemd/system (usa sudo; ejecútalo como el usuario dueño del repo)
+scripts/install-service.sh --uninstall   # quita la unidad (no toca el store ni .env.local)
+```
+
+El script es idempotente: genera la unidad a partir de [`scripts/whatsapp-mcp.service.in`](../scripts/whatsapp-mcp.service.in), hace `daemon-reload`, la habilita y la reinicia solo si cambió o no estaba activa. La unidad ejecuta `bun whatsapp-mcp-bun/index.ts --service` con `Restart=always` y `KillMode=process` (reiniciar el servicio no mata el puente Go ni corta las sesiones de WhatsApp).
+
+Qué hace `--service`:
+
+- No abre stdio ni ningún puerto propio (el puente sigue en `8080`; `3939` solo si añades `--http`).
+- Comprueba cada minuto que el puente está vivo y lo arranca si no lo está.
+- Envía los avisos configurados en `whatsapp-mcp-bun/.env.local`: `WEBHOOK_URL` (webhook), `ORCA_NOTIFY_BOT` (aviso local a Orca) o ambos.
+
+Para que solo avise el servicio, `.env.local` debe tener `NOTIFY_ONLY_SERVICE=1` (el instalador la añade si falta; `--no-env` lo evita). Los MCP de cada chat leen ese mismo archivo y, con esa variable, no envían ni al webhook ni a Orca. Sin ella se conserva el comportamiento anterior: cualquier proceso MCP puede avisar, uno cada vez gracias a los locks del store.
+
+Garantías al reiniciar: el emisor del webhook guarda el último `rowid` entregado por sesión y los IDs recientes en `whatsapp-bridge/store/webhook-state.json` (lock `webhook.lock`); el aviso a Orca hace lo mismo en `orca-notify-state.json` (lock `orca-notify.lock`). Un reinicio continúa donde quedó, sin duplicar; los mensajes con más de 10 minutos de antigüedad no se reenvían.
+
+Comandos útiles (servicio de usuario):
+
+```sh
+systemctl --user status whatsapp-mcp
+journalctl --user -u whatsapp-mcp -f
+systemctl --user restart whatsapp-mcp     # tras cambiar .env.local
+```
+
+Si el servicio de usuario se para al cerrar sesión, activa `linger` una vez: `sudo loginctl enable-linger $USER`. Tras activar `NOTIFY_ONLY_SERVICE=1`, reinicia (o reconecta con `/mcp`) los chats que ya tenían el MCP abierto: un proceso antiguo sigue con la configuración con la que arrancó.
+
 ## Compartir un proceso Bun entre chats
 
 Deja el puente Go en ejecución y arranca una instancia del servidor MCP en modo HTTP desde la carpeta del repositorio:
