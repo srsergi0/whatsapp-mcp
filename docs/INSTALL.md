@@ -103,10 +103,11 @@ Qué hace `--service`:
 - No abre stdio ni ningún puerto propio (el puente sigue en `8080`; `3939` solo si añades `--http`).
 - Comprueba cada minuto que el puente está vivo y lo arranca si no lo está.
 - Envía los avisos configurados en `whatsapp-mcp-bun/.env.local`: `WEBHOOK_URL` (webhook), `ORCA_NOTIFY_BOT` (aviso local a Orca) o ambos.
+- Webhook por sesión: `WEBHOOK_URL_<SESION>` (nombre de sesión en mayúsculas, `-` → `_`; p. ej. `WEBHOOK_URL_DEFAULT`, `WEBHOOK_URL_EMPRESA`) envía esa sesión a su propia URL; las demás usan `WEBHOOK_URL`. Cada URL reintenta por su cuenta: si una cae, las otras siguen entregando. Al arrancar, el log muestra a qué variable va cada sesión (`default->WEBHOOK_URL_DEFAULT, empresa->WEBHOOK_URL`), nunca la URL.
 
 Para que solo avise el servicio, `.env.local` debe tener `NOTIFY_ONLY_SERVICE=1` (el instalador la añade si falta; `--no-env` lo evita). Los MCP de cada chat leen ese mismo archivo y, con esa variable, no envían ni al webhook ni a Orca. Sin ella se conserva el comportamiento anterior: cualquier proceso MCP puede avisar, uno cada vez gracias a los locks del store.
 
-Garantías al reiniciar: el emisor del webhook guarda el último `rowid` entregado por sesión y los IDs recientes en `whatsapp-bridge/store/webhook-state.json` (lock `webhook.lock`); el aviso a Orca hace lo mismo en `orca-notify-state.json` (lock `orca-notify.lock`). Un reinicio continúa donde quedó, sin duplicar; los mensajes con más de 10 minutos de antigüedad no se reenvían.
+Garantías al reiniciar: el emisor del webhook guarda el último `rowid` entregado por sesión y los IDs recientes en `whatsapp-bridge/store/webhook-state.json` (lock `webhook.lock`); el aviso a Orca hace lo mismo en `orca-notify-state.json` (lock `orca-notify.lock`). Un reinicio continúa donde quedó, sin duplicar (también al añadir o quitar una `WEBHOOK_URL_<SESION>`: los mensajes pendientes de esa sesión van a su URL vigente); los mensajes con más de 10 minutos de antigüedad no se reenvían.
 
 Comandos útiles (servicio de usuario):
 

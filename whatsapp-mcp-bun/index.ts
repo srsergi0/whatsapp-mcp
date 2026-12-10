@@ -347,7 +347,7 @@ function createMcpServer() {
 }
 
 // --service: long-lived notifier (systemd). No stdio; keeps the bridge up so messages keep arriving
-// with no chat open, and owns WEBHOOK_URL / ORCA_NOTIFY_BOT. Combine with --http to also serve MCP.
+// with no chat open, and owns WEBHOOK_URL(_<SESSION>) / ORCA_NOTIFY_BOT. Combine with --http to also serve MCP.
 const service = isServiceMode();
 
 scheduleAutoUpdate();

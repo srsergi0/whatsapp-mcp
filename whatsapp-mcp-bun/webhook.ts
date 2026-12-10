@@ -184,15 +184,42 @@ export function writeWebhookState(path: string, state: WebhookState) {
 
 const SENT_KEEP = 2_000;
 
-// Delivers incoming rows past each dir's mark, in order. The mark advances only past rows that were
-// delivered (or skipped as stale/duplicate), so a failed POST is retried next tick and a restart
-// neither loses nor resends messages. `sent` dedups edits (INSERT OR REPLACE gives them a new rowid).
+// WEBHOOK_URL_<SESSION> (session name uppercased, '-' -> '_') overrides WEBHOOK_URL for that session.
+export function webhookEnvKey(session: string) {
+  return `WEBHOOK_URL_${session.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
+}
+
+// Returns the env var name that holds this session's URL (never the URL itself, so it is safe to log).
+export function webhookTargetFor(session: string, env: Record<string, string | undefined> = process.env): string | undefined {
+  const own = webhookEnvKey(session);
+  if (env[own]?.trim()) return own;
+  return env.WEBHOOK_URL?.trim() ? 'WEBHOOK_URL' : undefined;
+}
+
+export function webhookConfigured(env: Record<string, string | undefined> = process.env) {
+  return Object.entries(env).some(([k, v]) => /^WEBHOOK_URL(_[A-Z0-9_]+)?$/.test(k) && !!v?.trim());
+}
+
+// Delivers incoming rows past each dir's mark, in order, each session to its own target (see webhookTargetFor).
+// The mark advances only past rows that were delivered (or skipped as stale/duplicate), so a failed POST is
+// retried next tick and a restart neither loses nor resends messages. Each target runs on its own: a failing
+// endpoint stops only its sessions, the others keep going. `route` returns undefined to skip a session
+// (no URL, or its target is backing off). `sent` dedups edits (INSERT OR REPLACE gives them a new rowid).
+// Returns one entry per target that was attempted: true = all delivered, false = retry later.
 export async function deliverPending(
-  dirs: [string, string][], state: WebhookState, post: (p: Payload) => Promise<boolean>, now = Date.now(),
-): Promise<boolean> {
+  dirs: [string, string][], state: WebhookState,
+  route: (session: string) => string | undefined,
+  post: (target: string, p: Payload) => Promise<boolean>, now = Date.now(),
+): Promise<Record<string, boolean>> {
   const sent = new Set(state.sent);
-  try {
-    for (const [session, dir] of dirs) {
+  const byTarget = new Map<string, [string, string][]>();
+  for (const [session, dir] of dirs) {
+    const target = route(session);
+    if (!target) continue;
+    byTarget.set(target, [...byTarget.get(target) ?? [], [session, dir]]);
+  }
+  const deliverTarget = async (target: string, list: [string, string][]) => {
+    for (const [session, dir] of list) {
       const path = join(dir, 'messages.db');
       if (!existsSync(path)) continue;
       const db = new Database(path, { readonly: true });
@@ -210,20 +237,30 @@ export async function deliverPending(
         if (!sent.has(key) && now - new Date(row.timestamp).getTime() <= MAX_AGE_MS) {
           const payload = buildWebhookPayload(row, undefined, session);
           payload.sender_name = contacts.name(payload.sender) ?? '';
-          if (!await post(payload)) return false;
+          if (!await post(target, payload)) return false;
           sent.add(key);
         }
         state.marks[dir] = row.rowid;
       }
     }
     return true;
+  };
+  const results: Record<string, boolean> = {};
+  try {
+    await Promise.all([...byTarget].map(async ([target, list]) => {
+      results[target] = await deliverTarget(target, list).catch(error => {
+        console.error(`Webhook ${target} poll failed: ${error instanceof Error ? error.message : error}`);
+        return false;
+      });
+    }));
+    return results;
   } finally {
     state.sent = [...sent].slice(-SENT_KEEP);
   }
 }
 
 // true = delivered (or rejected for good with 4xx); false = retry later (network error, 5xx, 429).
-async function postWebhook(url: string, payload: Payload): Promise<boolean> {
+async function postWebhook(target: string, url: string, payload: Payload): Promise<boolean> {
   try {
     const res = await fetch(url, {
       method: 'POST',
@@ -233,48 +270,56 @@ async function postWebhook(url: string, payload: Payload): Promise<boolean> {
     });
     if (res.ok) return true;
     // Never log the URL: it may embed a secret.
-    console.error(`Webhook POST returned HTTP ${res.status}${res.status === 429 || res.status >= 500 ? ', will retry' : ', dropped'}`);
+    console.error(`Webhook ${target} POST returned HTTP ${res.status}${res.status === 429 || res.status >= 500 ? ', will retry' : ', dropped'}`);
     return !(res.status === 429 || res.status >= 500);
   } catch (error) {
-    console.error(`Webhook POST failed: ${error instanceof Error ? error.name : 'error'}, will retry`);
+    console.error(`Webhook ${target} POST failed: ${error instanceof Error ? error.name : 'error'}, will retry`);
     return false;
   }
 }
 
-// Polls each session's messages.db for new incoming rows; POSTs them to WEBHOOK_URL
-// and/or batches them into an `orca orchestration send` to bot ORCA_NOTIFY_BOT.
+// Polls each session's messages.db for new incoming rows; POSTs them to the session's WEBHOOK_URL_<SESSION>
+// (or WEBHOOK_URL) and/or batches them into an `orca orchestration send` to bot ORCA_NOTIFY_BOT.
 export function startWebhook({ service = isServiceMode() } = {}) {
   loadLocalEnv();
-  const url = process.env.WEBHOOK_URL;
+  const hasUrl = webhookConfigured(process.env);
   const bot = process.env.ORCA_NOTIFY_BOT;
-  if ((url || bot) && !notifyAllowed(process.env, service)) {
+  if ((hasUrl || bot) && !notifyAllowed(process.env, service)) {
     console.error('Notifications left to the --service process (NOTIFY_ONLY_SERVICE=1)');
     return;
   }
   if (bot) startOrcaNotify(bot);
-  if (!url) return;
+  if (!hasUrl) return;
   // One sender per store dir; progress lives in the store so a restart or a takeover resumes where it stopped.
   const lockPath = join(storeDir, 'webhook.lock');
   const statePath = join(storeDir, 'webhook-state.json');
   let running = false;
-  let backoffUntil = 0;
   let holding = false;
+  const backoffUntil = new Map<string, number>(); // per target: one endpoint down never delays another
   const timer = setInterval(() => {
-    if (running || Date.now() < backoffUntil) return;
+    if (running) return;
     if (!acquireLock(lockPath)) { holding = false; return; }
     if (!holding) { holding = true; console.error('Webhook sender: this process holds webhook.lock'); }
     running = true;
     (async () => {
+      const now = Date.now();
+      const route = (session: string) => {
+        const target = webhookTargetFor(session);
+        return target && now >= (backoffUntil.get(target) ?? 0) ? target : undefined;
+      };
       const state = readWebhookState(statePath);
-      const ok = await deliverPending(sessionDirs(), state, p => postWebhook(url, p));
+      const results = await deliverPending(sessionDirs(), state, route, (target, p) => postWebhook(target, process.env[target]!.trim(), p));
       writeWebhookState(statePath, state);
-      if (!ok) backoffUntil = Date.now() + 10_000;
+      for (const [target, ok] of Object.entries(results)) {
+        if (ok) backoffUntil.delete(target); else backoffUntil.set(target, Date.now() + 10_000);
+      }
     })()
       .catch(error => console.error(`Webhook poll failed: ${error instanceof Error ? error.message : error}`))
       .finally(() => { running = false; });
   }, POLL_MS);
   timer.unref();
-  console.error(`Webhook enabled for new incoming messages${service ? ' (service mode)' : ''}`);
+  const routes = sessionDirs().map(([session]) => `${session}->${webhookTargetFor(session) ?? 'none'}`).join(', ');
+  console.error(`Webhook enabled for new incoming messages${service ? ' (service mode)' : ''}: ${routes}`);
 }
 
 // Only the lock holder reads and sends. Progress lives in a shared marks file, so whichever

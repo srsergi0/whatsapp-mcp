@@ -46,7 +46,14 @@ cd whatsapp-mcp-bun && bun run start:http   # equivale a: bun index.ts --http
 {"chat_jid":"…@s.whatsapp.net","chat_name":"Ana","sender":"…@s.whatsapp.net","sender_name":"Ana","timestamp":"2026-12-04T14:08:22.125Z","text":"hola","is_group":false,"message_id":"3EB0…","session":"default"}
 ```
 
-Sin `WEBHOOK_URL` queda desactivado. La URL nunca se escribe en los logs. Solo un proceso envía a la vez (lock `webhook.lock` en el store) y el progreso se guarda en `webhook-state.json`, así que un reinicio no pierde ni duplica mensajes (los de más de 10 minutos se descartan). Si el endpoint falla (error de red, 5xx o 429) se reintenta; un 4xx descarta ese mensaje.
+**Un webhook por sesión:** `WEBHOOK_URL_<SESION>` (nombre de la sesión en mayúsculas y `-` cambiado por `_`; p. ej. `WEBHOOK_URL_DEFAULT` para `default`, `WEBHOOK_URL_EMPRESA` para `empresa`) envía los mensajes de esa sesión a su propia URL. Las sesiones sin URL propia usan `WEBHOOK_URL`; si tampoco existe, sus mensajes no se envían.
+
+```sh
+WEBHOOK_URL=https://…/empresa        # por defecto (p. ej. la automatización de empresa)
+WEBHOOK_URL_DEFAULT=https://…/personal  # solo la sesión default
+```
+
+Sin ninguna `WEBHOOK_URL*` queda desactivado. Las URL nunca se escriben en los logs (solo el nombre de la variable, p. ej. `WEBHOOK_URL_DEFAULT`). Solo un proceso envía a la vez (lock `webhook.lock` en el store) y el progreso de cada sesión se guarda en `webhook-state.json`, así que un reinicio no pierde ni duplica mensajes (los de más de 10 minutos se descartan). Si un endpoint falla (error de red, 5xx o 429) se reintenta solo ese endpoint; los demás siguen entregando sin esperar. Un 4xx descarta ese mensaje.
 
 **Despertar un bot de Orca (local, sin webhook):** define `ORCA_NOTIFY_BOT=Tito` y cada `ORCA_NOTIFY_INTERVAL_SEC` segundos (60 por defecto) los mensajes entrantes nuevos se agrupan en un `orca orchestration send --to bot:Tito --type handoff`. `ORCA_NOTIFY_CHAT_ID` (de `orca bot chats`) lo envía a ese chat del bot en vez de su Home Chat; Orca rechaza enviar desde el mismo chat destino, así que el MCP que corre dentro de ese chat no avisa: hace falta otro chat del bot (p. ej. su Home Chat) con el MCP abierto. Si un envío falla, el proceso suelta el lock y el siguiente MCP reenvía desde donde quedó el último aviso entregado (`orca-notify-state.json` en el store), sin perder mensajes de hasta 10 minutos. `ORCA_NOTIFY_CHATS` (JIDs o nombres separados por comas) limita los chats y `ORCA_NOTIFY_SESSIONS` (nombres de sesión separados por comas, p. ej. `empresa`) limita las cuentas; sin ella avisan todas. Cada mensaje del aviso indica su `session=<nombre>` para pasarla a las herramientas. Como Orca arranca el MCP sin variables de entorno, también se leen de `whatsapp-mcp-bun/.env.local` (ignorado por git). Solo un proceso MCP notifica (lock `orca-notify.lock` en el store); sin el servicio fijo (ver abajo) solo avisa mientras alguna sesión de Orca mantenga vivo el MCP.
 
@@ -64,7 +71,7 @@ Elige el modo de aviso según la instalación; el servicio puede usar uno o los 
 
 | Modo | Cuándo | Variables |
 | --- | --- | --- |
-| Webhook | Hay un endpoint HTTP que recibe los mensajes (p. ej. instalaciones con Orca que exponen webhooks) | `WEBHOOK_URL` |
+| Webhook | Hay un endpoint HTTP que recibe los mensajes (p. ej. instalaciones con Orca que exponen webhooks) | `WEBHOOK_URL`, opcional `WEBHOOK_URL_<SESION>` por sesión |
 | Aviso local a Orca | No hay webhook disponible; el bot de Orca corre en la misma máquina con el CLI `orca` | `ORCA_NOTIFY_BOT`, opcionales `ORCA_NOTIFY_CHAT_ID`, `ORCA_NOTIFY_SESSIONS`, `ORCA_NOTIFY_CHATS`, `ORCA_NOTIFY_INTERVAL_SEC` |
 
 Ambos modos guardan su progreso en el store (`webhook-state.json`, `orca-notify-state.json`) y usan un lock (`webhook.lock`, `orca-notify.lock`), así que tras un reinicio continúan donde quedaron. Tras cambiar `.env.local`, reinicia el servicio (`systemctl --user restart whatsapp-mcp`) y los chats que ya tenían el MCP abierto. Detalles, servicio de sistema y desinstalación: [docs/INSTALL.md](docs/INSTALL.md#servicio-fijo-systemd).

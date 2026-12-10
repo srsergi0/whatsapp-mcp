@@ -1,9 +1,9 @@
 import { expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Database } from 'bun:sqlite';
-import { acquireLock, releaseLock, buildOrcaBody, buildWebhookPayload, chatFilter, collectSince, deliverPending, isServiceMode, loadLocalEnv, notifyAllowed, readMarks, readWebhookState, sessionFilter, writeWebhookState } from './webhook';
+import { acquireLock, releaseLock, buildOrcaBody, buildWebhookPayload, chatFilter, collectSince, deliverPending, isServiceMode, loadLocalEnv, notifyAllowed, readMarks, readWebhookState, sessionFilter, webhookConfigured, webhookEnvKey, webhookTargetFor, writeWebhookState } from './webhook';
 
 test('buildWebhookPayload maps a messages.db row to the webhook JSON', () => {
   const row = {
@@ -125,36 +125,112 @@ test('deliverPending resumes from persisted state: no loss on failure, no resend
   const statePath = join(dir, 'webhook-state.json');
   const dirs: [string, string][] = [['default', dir]];
   const posted: string[] = [];
-  const ok = async (p: { message_id: string }) => { posted.push(p.message_id); return true; };
+  const ok = async (_t: string, p: { message_id: string }) => { posted.push(p.message_id); return true; };
+  const route = () => 'WEBHOOK_URL';
   try {
     add('old');
     let state = readWebhookState(statePath);
-    expect(await deliverPending(dirs, state, ok)).toBe(true); // first sight: no backfill
+    expect(await deliverPending(dirs, state, route, ok)).toEqual({ WEBHOOK_URL: true }); // first sight: no backfill
     writeWebhookState(statePath, state);
     expect(posted).toEqual([]);
 
     add('a'); add('mine', 1); add('b'); add('c');
     state = readWebhookState(statePath);
     // endpoint fails on 'b': 'a' is delivered, mark stops before 'b'
-    expect(await deliverPending(dirs, state, async p => p.message_id !== 'b' && ok(p))).toBe(false);
+    expect(await deliverPending(dirs, state, route, async (t, p) => p.message_id !== 'b' && ok(t, p))).toEqual({ WEBHOOK_URL: false });
     writeWebhookState(statePath, state);
     expect(posted).toEqual(['a']);
     expect(state.marks[dir]).toBe(2); // row 3 is our own message, not selected
 
     // "restart": a fresh read of the state retries 'b' and 'c' only
     state = readWebhookState(statePath);
-    expect(await deliverPending(dirs, state, ok)).toBe(true);
+    expect(await deliverPending(dirs, state, route, ok)).toEqual({ WEBHOOK_URL: true });
     writeWebhookState(statePath, state);
     expect(posted).toEqual(['a', 'b', 'c']);
 
     // an edit re-inserts 'c' with a new rowid: not resent
     db.run("DELETE FROM messages WHERE id = 'c'"); add('c');
     state = readWebhookState(statePath);
-    expect(await deliverPending(dirs, state, ok)).toBe(true);
+    expect(await deliverPending(dirs, state, route, ok)).toEqual({ WEBHOOK_URL: true });
     expect(posted).toEqual(['a', 'b', 'c']);
     expect(readWebhookState(join(dir, 'missing.json'))).toEqual({ marks: {}, sent: [] });
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('webhookTargetFor: WEBHOOK_URL_<SESSION> wins, WEBHOOK_URL is the fallback', () => {
+  const env = { WEBHOOK_URL: 'https://a', WEBHOOK_URL_DEFAULT: 'https://b', WEBHOOK_URL_MI_CUENTA: ' ', WEBHOOK_URL_OTRA_2: 'https://c' };
+  expect(webhookEnvKey('mi-cuenta')).toBe('WEBHOOK_URL_MI_CUENTA');
+  expect(webhookTargetFor('default', env)).toBe('WEBHOOK_URL_DEFAULT');
+  expect(webhookTargetFor('empresa', env)).toBe('WEBHOOK_URL');
+  expect(webhookTargetFor('mi-cuenta', env)).toBe('WEBHOOK_URL'); // blank own URL: fallback
+  expect(webhookTargetFor('otra_2', env)).toBe('WEBHOOK_URL_OTRA_2');
+  expect(webhookTargetFor('empresa', { WEBHOOK_URL_DEFAULT: 'https://b' })).toBeUndefined();
+  expect(webhookConfigured({ WEBHOOK_URL_DEFAULT: 'https://b' })).toBe(true);
+  expect(webhookConfigured({ WEBHOOK_URL: '', OTHER: 'x' })).toBe(false);
+});
+
+test('deliverPending: per-session URLs, a down endpoint does not block the other, no loss or resend', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'webhook-multi-'));
+  const mk = (name: string) => {
+    const dir = join(root, name);
+    mkdirSync(dir);
+    const db = new Database(join(dir, 'messages.db'));
+    db.run('CREATE TABLE messages (id TEXT, chat_jid TEXT, sender TEXT, content TEXT, timestamp TEXT, media_type TEXT, is_from_me INTEGER)');
+    db.run('CREATE TABLE chats (jid TEXT, name TEXT)');
+    const add = (id: string) => db.run('INSERT INTO messages VALUES (?, ?, ?, ?, ?, NULL, 0)', [id, '51@s.whatsapp.net', '51', id, new Date().toISOString()]);
+    return { dir, db, add };
+  };
+  const def = mk('default'), emp = mk('empresa'), otra = mk('otra');
+  const dirs: [string, string][] = [['default', def.dir], ['empresa', emp.dir], ['otra', otra.dir]];
+  const env = { WEBHOOK_URL: 'https://shared', WEBHOOK_URL_DEFAULT: 'https://own' };
+  const route = (s: string) => webhookTargetFor(s, env);
+  const statePath = join(root, 'webhook-state.json');
+  const posted: string[] = [];
+  let down = new Set<string>();
+  const post = async (t: string, p: { message_id: string; session: string }) => {
+    if (down.has(t)) return false;
+    posted.push(`${t}:${p.session}:${p.message_id}`);
+    return true;
+  };
+  const tick = async (r: (s: string) => string | undefined = route) => {
+    const state = readWebhookState(statePath);
+    const res = await deliverPending(dirs, state, r, post);
+    writeWebhookState(statePath, state);
+    return res;
+  };
+  try {
+    def.add('d0'); emp.add('e0'); otra.add('o0');
+    await tick(); // first sight: no backfill
+    def.add('d1'); emp.add('e1'); otra.add('o1');
+    down = new Set(['WEBHOOK_URL_DEFAULT']);
+    expect(await tick()).toEqual({ WEBHOOK_URL_DEFAULT: false, WEBHOOK_URL: true });
+    expect(posted).toEqual(['WEBHOOK_URL:empresa:e1', 'WEBHOOK_URL:otra:o1']);
+
+    // the default endpoint is backing off (route skips it): the shared one keeps delivering
+    emp.add('e2');
+    expect(await tick(s => (s === 'default' ? undefined : route(s)))).toEqual({ WEBHOOK_URL: true });
+    expect(posted.at(-1)).toBe('WEBHOOK_URL:empresa:e2');
+
+    // shared endpoint now down, default back: default gets its backlog, shared keeps its own
+    def.add('d2'); emp.add('e3');
+    down = new Set(['WEBHOOK_URL']);
+    expect(await tick()).toEqual({ WEBHOOK_URL_DEFAULT: true, WEBHOOK_URL: false });
+    expect(posted.slice(-2)).toEqual(['WEBHOOK_URL_DEFAULT:default:d1', 'WEBHOOK_URL_DEFAULT:default:d2']);
+
+    down = new Set();
+    expect(await tick()).toEqual({ WEBHOOK_URL_DEFAULT: true, WEBHOOK_URL: true });
+    expect(posted.slice(-1)).toEqual(['WEBHOOK_URL:empresa:e3']);
+    expect(await tick()).toEqual({ WEBHOOK_URL_DEFAULT: true, WEBHOOK_URL: true });
+    // each message exactly once, to the URL of its session
+    expect([...posted].sort()).toEqual([
+      'WEBHOOK_URL:empresa:e1', 'WEBHOOK_URL:empresa:e2', 'WEBHOOK_URL:empresa:e3', 'WEBHOOK_URL:otra:o1',
+      'WEBHOOK_URL_DEFAULT:default:d1', 'WEBHOOK_URL_DEFAULT:default:d2',
+    ]);
+  } finally {
+    for (const x of [def, emp, otra]) x.db.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });
