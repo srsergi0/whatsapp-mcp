@@ -91,7 +91,28 @@ func bindLocalListener(explicitPort int) (net.Listener, int, error) {
 }
 
 func writePortFile(path string, port int) error {
-	return os.WriteFile(path, []byte(strconv.Itoa(port)+"\n"), 0600)
+	payload := []byte(strconv.Itoa(port) + "\n")
+	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
+	if err := os.WriteFile(tmp, payload, 0600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(path)
+		if rerr := os.Rename(tmp, path); rerr != nil {
+			_ = os.Remove(tmp)
+			return rerr
+		}
+	}
+	return nil
+}
+
+func removePortFileIfMatches(path string, port int) {
+	if port <= 0 {
+		return
+	}
+	if readPortFile(path) == port {
+		_ = os.Remove(path)
+	}
 }
 
 func digitsOnly(s string) string {

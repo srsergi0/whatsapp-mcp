@@ -158,8 +158,11 @@ func logEvent(evtType string, data map[string]interface{}) {
 
 // ---------- main dispatcher ----------
 
-func registerActionHandler(sessions *SessionManager) {
-	http.HandleFunc("/api/action", func(w http.ResponseWriter, r *http.Request) {
+func registerActionHandler(mux *http.ServeMux, sessions *SessionManager) {
+	if mux == nil {
+		mux = http.DefaultServeMux
+	}
+	mux.HandleFunc("/api/action", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
