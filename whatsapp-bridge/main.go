@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -1183,9 +1184,32 @@ func extractDirectPathFromURL(rawURL string) string {
 }
 
 // Start a REST API server to expose the WhatsApp client functionality across all active sessions
-func startRESTServer(sessions *SessionManager, port int, token string) (int, error) {
+func startRESTServer(sessions *SessionManager, storeDir string, port int, token string, lock *BridgeLock) (*http.Server, int, error) {
+	if storeDir == "" {
+		storeDir = "store"
+	}
+	mux := http.NewServeMux()
+
+	// Lightweight lock-free health probe used by MCP clients so liveness checks never
+	// stall behind SessionManager locks or WhatsApp reconnects.
+	var boundPort int
+	mux.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"success": true,
+			"status":  "ok",
+			"pid":     os.Getpid(),
+			"port":    boundPort,
+			"version": bridgeVersion,
+		})
+	})
+
 	// Handler for sending messages
-	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -1243,7 +1267,7 @@ func startRESTServer(sessions *SessionManager, port int, token string) (int, err
 	})
 
 	// Handler for downloading media
-	http.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -1327,29 +1351,37 @@ func startRESTServer(sessions *SessionManager, port int, token string) (int, err
 		json.NewEncoder(w).Encode(resp)
 	})
 
-	registerActionHandler(sessions)
-	registerHookHandlers(http.DefaultServeMux, sessions.Hooks())
+	registerActionHandler(mux, sessions)
+	registerHookHandlers(mux, sessions.Hooks())
 
 	// Bind local loopback listener (auto-selecting a free port when port == 0)
-	ln, boundPort, err := bindLocalListener(port)
+	ln, selectedPort, err := bindLocalListener(port)
 	if err != nil {
-		return 0, fmt.Errorf("failed to listen on local API port: %w", err)
+		return nil, 0, fmt.Errorf("failed to listen on local API port: %w", err)
 	}
+	boundPort = selectedPort
 	activeBridgePort = boundPort
-	if err := writePortFile(apiPortFile, boundPort); err != nil {
-		fmt.Printf("Warning: could not write %s: %v\n", apiPortFile, err)
+	if lock != nil {
+		if err := lock.UpdatePort(boundPort); err != nil {
+			fmt.Printf("Warning: could not update bridge.lock port: %v\n", err)
+		}
+	}
+	portFile := filepath.Join(storeDir, "api-port")
+	if err := writePortFile(portFile, boundPort); err != nil {
+		fmt.Printf("Warning: could not write %s: %v\n", portFile, err)
 	}
 
 	serverAddr := fmt.Sprintf("127.0.0.1:%d", boundPort)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
 
+	srv := &http.Server{Handler: localAPI(token, mux)}
 	// Run server in a goroutine so it doesn't block
 	go func() {
-		if err := http.Serve(ln, localAPI(token)); err != nil {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			fmt.Printf("REST API server error: %v\n", err)
 		}
 	}()
-	return boundPort, nil
+	return srv, boundPort, nil
 }
 
 func main() {
@@ -1358,12 +1390,31 @@ func main() {
 
 	// Set up logger
 	logger := waLog.Stdout("Client", "INFO", true)
+
+	// Enforce a single whatsapp-bridge process per store directory BEFORE opening SQLite,
+	// binding any port, writing api-port, or connecting WhatsApp sessions.
+	storeDir := resolveStoreDir()
+	bridgeLock, existing, err := acquireBridgeLock(storeDir)
+	if err != nil {
+		if errors.Is(err, ErrBridgeAlreadyRunning) {
+			existingPort := existing.Port
+			if existingPort == 0 {
+				existingPort = readPortFile(filepath.Join(storeDir, "api-port"))
+			}
+			logger.Infof("Another whatsapp-bridge instance is already running for %q (pid=%d, port=%d); exiting without starting a duplicate.", storeDir, existing.PID, existingPort)
+			os.Exit(exitCodeAlreadyRunning)
+		}
+		logger.Errorf("Failed to acquire bridge instance lock in %q: %v", storeDir, err)
+		os.Exit(1)
+	}
+	defer bridgeLock.Release()
+
 	logger.Infof("Starting WhatsApp multi-session bridge (%s)...", deviceName)
 
 	// Create database logger for session stores
 	dbLog := waLog.Stdout("Database", "INFO", true)
 
-	sessionMgr, err := NewSessionManager("store", logger, dbLog)
+	sessionMgr, err := NewSessionManager(storeDir, logger, dbLog)
 	if err != nil {
 		logger.Errorf("Failed to initialize session manager: %v", err)
 		return
@@ -1375,16 +1426,20 @@ func main() {
 	if v := os.Getenv("WHATSAPP_BRIDGE_PORT"); v != "" {
 		fmt.Sscan(v, &explicitPort)
 	}
-	token, err := bridgeToken()
+	token, err := bridgeTokenAt(storeDir)
 	if err != nil {
 		logger.Errorf("Failed to initialize bridge token: %v", err)
 		return
 	}
-	boundPort, err := startRESTServer(sessionMgr, explicitPort, token)
+	srv, boundPort, err := startRESTServer(sessionMgr, storeDir, explicitPort, token, bridgeLock)
 	if err != nil {
 		logger.Errorf("Failed to start REST API server: %v", err)
 		return
 	}
+	defer func() {
+		_ = srv.Close()
+		removePortFileIfMatches(filepath.Join(storeDir, "api-port"), boundPort)
+	}()
 
 	// Connect all already-paired sessions concurrently inside this shared bridge process
 	sessionMgr.ConnectAll()
