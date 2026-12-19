@@ -81,7 +81,10 @@ export function createRemoteHandler(options: RemoteOptions) {
   const origin = base.origin;
   const resource = new URL('/mcp', base);
   const store = createOAuthStore(baseDir, () => Math.floor(now() / 1000));
-  const files = createRemoteFiles({ publicUrl: origin, isGrantActive: id => !!store.getGrant(id), baseDir, now });
+  const files = createRemoteFiles({ publicUrl: origin, isGrantActive: (id, session) => {
+    const grant = store.getGrant(id);
+    return !!grant && (session === undefined || Object.hasOwn(grant.sessions, session));
+  }, baseDir, now });
   const codes = new Map<string, Code>();
   const handleMcp = createMcpEndpoint();
   const cookies = createCookies(local);
@@ -290,7 +293,7 @@ export function createRemoteHandler(options: RemoteOptions) {
       if (auth instanceof Response) return auth;
       const grant = store.getGrant(String(auth.extra?.grantId));
       if (!grant) return new Response('Unauthorized', { status: 401 });
-      return handleMcp(request, grant.id, () => createMcpServer(createRemoteAccess(grant, files, baseDir)));
+      return handleMcp(request, grant.id, () => createMcpServer(createRemoteAccess(grant.id, () => store.getGrant(grant.id)?.sessions ?? {}, files, baseDir)));
     }
     return await panel.handle(request, ip) ?? await files.handle(request) ?? new Response('Not found', { status: 404 });
   }

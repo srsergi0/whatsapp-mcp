@@ -9,7 +9,7 @@ const MAX_FILE = 64 * 1024 * 1024;
 const MAX_UPLOADS_PER_GRANT = 20;
 
 type Upload = { grant: string; dir: string; path: string; ticket: string; state: 'waiting' | 'receiving' | 'ready'; expires: number };
-type Download = { grant: string; path: string; expires: number };
+type Download = { grant: string; session: string; path: string; expires: number };
 
 export type RemoteFiles = ReturnType<typeof createRemoteFiles>;
 
@@ -31,7 +31,8 @@ function looksLikeText(path: string): boolean {
  * Each upload belongs to one grant; links are random, expire in 10 minutes and die with the grant.
  */
 export function createRemoteFiles(options: {
-  publicUrl: string; isGrantActive: (grant: string) => boolean; baseDir?: string; now?: () => number; maxFile?: number;
+  publicUrl: string; /** With session, whether the access still includes it. */
+  isGrantActive: (grant: string, session?: string) => boolean; baseDir?: string; now?: () => number; maxFile?: number;
 }) {
   const { publicUrl, isGrantActive, baseDir = storeDir, now = Date.now, maxFile = MAX_FILE } = options;
   const root = join(baseDir, 'remote-uploads');
@@ -90,7 +91,7 @@ export function createRemoteFiles(options: {
       return upload.path;
     },
 
-    createDownload(grant: string, path: string): string {
+    createDownload(grant: string, session: string, path: string): string {
       const real = realpathSync(path);
       const inside = real.startsWith(realpathSync(baseDir) + sep);
       // Attachments live in one folder per chat; the databases and keys sit next to those folders.
@@ -99,7 +100,7 @@ export function createRemoteFiles(options: {
       }
       prune();
       const id = randomBytes(32).toString('base64url');
-      downloads.set(id, { grant, path: real, expires: now() + TTL_MS });
+      downloads.set(id, { grant, session, path: real, expires: now() + TTL_MS });
       return `${publicUrl}/files/${id}`;
     },
 
@@ -138,7 +139,7 @@ export function createRemoteFiles(options: {
       if (!id) return undefined;
       if (request.method !== 'GET') return new Response('Usa GET', { status: 405, headers: { Allow: 'GET' } });
       const download = downloads.get(id);
-      if (!download || !isGrantActive(download.grant) || !existsSync(download.path)) return gone();
+      if (!download || !isGrantActive(download.grant, download.session) || !existsSync(download.path)) return gone();
       return new Response(Bun.file(download.path), { headers: {
         'Content-Type': 'application/octet-stream',
         'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(basename(download.path)).replace(/['()*]/g, c => '%' + c.charCodeAt(0).toString(16))}`,

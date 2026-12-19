@@ -27,11 +27,14 @@ Escucha solo en `127.0.0.1`; un túnel HTTPS (p. ej. Cloudflare) debe enviar el 
 claude mcp add --transport http whatsapp https://tu-dominio/mcp
 ```
 
-En Claude web o escritorio: agrega un conector personalizado con la misma URL. Se abre la página de acceso: entra con el usuario administrador, marca las sesiones que recibe esa aplicación y autoriza. Para cambiar la selección, vuelve a conectar.
+En Claude web o escritorio: agrega un conector personalizado con la misma URL. Se abre la página de acceso: entra con el usuario administrador, marca las sesiones que recibe esa aplicación y autoriza. Después puedes cambiar la selección en el panel, sin volver a conectar.
 
 ## Panel
 
-`https://tu-dominio` pide usuario y contraseña. Ahí se enlazan sesiones con un código de emparejamiento, se quitan, y se ven y revocan las aplicaciones con acceso.
+`https://tu-dominio` pide usuario y contraseña. Ahí se enlazan sesiones con un código de emparejamiento, se quitan, y se administran:
+
+- **Aplicaciones con acceso:** *Editar* cambia qué sesiones usa cada una y vale de inmediato, aunque esté conectada; *Revocar* la desconecta.
+- **Webhook de cada sesión:** crear, editar y borrar la dirección que recibe sus mensajes nuevos, y sus opciones (los que escribes tú, grupos). Es el mismo que maneja la herramienta `sessions` del MCP local. La dirección guardada se muestra recortada. Lo envía el servicio (`--service`), que el Docker ya incluye. Las reglas de `hook_action` ([HOOKS.md](HOOKS.md)) son aparte y no aparecen aquí.
 
 El administrador se crea una sola vez, en `/setup`:
 

@@ -50,7 +50,7 @@ function createMcpServer(access?: RemoteAccess) {
 
   if (access) {
     server.registerTool('sessions', {
-      description: 'List the WhatsApp sessions this connection is authorized to use. To add another one, reconnect and sign in again.',
+      description: 'List the WhatsApp sessions this connection is authorized to use. The administrator adds or removes them in the panel.',
       inputSchema: z.object({}),
     }, async () => text({ sessions: access.list() }));
     server.registerTool('file_upload', {
