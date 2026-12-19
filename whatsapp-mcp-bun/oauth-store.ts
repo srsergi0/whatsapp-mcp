@@ -85,6 +85,8 @@ export function createOAuthStore(baseDir = storeDir, now = () => Math.floor(Date
       db.run('INSERT INTO grants VALUES (?, ?, ?, ?, ?)', [grantId, clientId, JSON.stringify(sessions), now(), now()]);
       return { grantId, tokens: issue(grantId) };
     }),
+    /** Open connections notice it on their next call. False when the access no longer exists. */
+    setGrantSessions: (id: string, sessions: GrantedSessions) => db.run('UPDATE grants SET sessions = ? WHERE id = ?', [JSON.stringify(sessions), id]).changes > 0,
     verifyAccess(token: string): { grant: Grant; expiresAt: number } | undefined {
       const row = findToken(token, 'access');
       if (!row || row.expires_at <= now()) return undefined;

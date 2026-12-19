@@ -3,10 +3,11 @@ import { existsSync } from 'node:fs';
 import { Database } from 'bun:sqlite';
 import { join } from 'node:path';
 import type { OAuthStore } from './oauth-store';
-import { accountOfStore } from './remote-access';
+import { accountOfStore, type GrantedSessions } from './remote-access';
 import type { createAdmin } from './remote-admin';
 import { type createCookies, type createLogins, LOGIN_TTL_MS } from './remote-login';
-import { confirmRemovePage, errorPage, pairingPage, panelPage, type PanelSession, setupCodePage, setupPage, signInPage } from './remote-page';
+import { confirmRemovePage, confirmRemoveWebhookPage, editAccessPage, errorPage, type GroupOption, pairingPage, panelPage, type PanelSession, setupCodePage, setupPage, signInPage, webhookPage } from './remote-page';
+import { clearSessionWebhook, describeWebhook, normalizeGroupJids, validateWebhookUrl, type WebhookOptions, writeSessionWebhook, writeWebhookOptions } from './session-webhook';
 import { canonicalSessionName, readSessionsRegistry, resolveSessionStoreDir, sessionLabel } from './sessions';
 
 // An empty server left public without an owner stops accepting one.
@@ -42,6 +43,22 @@ function hasMessages(baseDir: string): boolean {
     const db = new Database(path, { readonly: true });
     try { return !!db.query('SELECT 1 FROM chats LIMIT 1').get(); } catch { return true; } finally { db.close(); }
   });
+}
+
+/** Groups this session knows, newest first, plus the allowed ones it no longer has. */
+function groupOptions(dir: string, allowed: string[]): GroupOption[] {
+  const names = new Map<string, string>();
+  const path = join(dir, 'messages.db');
+  if (existsSync(path)) {
+    const db = new Database(path, { readonly: true });
+    try {
+      for (const row of db.query<{ jid: string; name: string | null }, []>("SELECT jid, name FROM chats WHERE jid LIKE '%@g.us' ORDER BY last_message_time DESC").all()) {
+        names.set(row.jid.toLowerCase(), row.name || row.jid);
+      }
+    } catch {} finally { db.close(); }
+  }
+  const option = (jid: string) => ({ jid, name: names.get(jid) ?? jid, allowed: allowed.includes(jid) });
+  return [...allowed.map(option), ...[...names.keys()].filter(jid => !allowed.includes(jid)).map(option)];
 }
 
 export function createPanel(deps: Deps) {
@@ -94,12 +111,48 @@ export function createPanel(deps: Deps) {
     return enter();
   }
 
+  /** Same configuration as the sessions tool of the MCP: webhook.json next to the session. The URL only comes out masked. */
+  function webhookOf(name: string) {
+    if (!Object.hasOwn(readSessionsRegistry(baseDir).sessions, name)) return undefined;
+    const { dir } = resolveSessionStoreDir(name, baseDir);
+    return { dir, url: undefined, source: undefined, ...describeWebhook(name, dir) };
+  }
+
+  async function webhooks(form: URLSearchParams): Promise<Response> {
+    const name = form.get('name') ?? '';
+    const current = webhookOf(name);
+    if (!current) return panel(undefined, 'Esa sesión no existe.');
+    const label = sessionLabel(name, baseDir);
+    const own = current.source === 'session';
+    const show = (options: WebhookOptions, error?: string) =>
+      webhookPage({ name, label, url: current.url, own, options, groups: groupOptions(current.dir, options.allow_groups), error });
+    switch (form.get('step')) {
+      case 'remove': return own ? confirmRemoveWebhookPage(name, label, current.url!) : go('/');
+      case 'remove-confirmed':
+        clearSessionWebhook(current.dir);
+        return panel(`Se borró el webhook de ${label}.`);
+      case 'save': {
+        const options = { ...current.options, include_from_me: form.has('include_from_me'), ignore_groups: form.has('ignore_groups') };
+        const typed = (form.get('url') ?? '').trim();
+        try { options.allow_groups = normalizeGroupJids(form.getAll('group')); } catch { return show(options, 'Hay un grupo no válido.'); }
+        if (!typed && !own) return show(options, 'Escribe la dirección del webhook.');
+        // Everything is checked before writing anything.
+        try { if (typed) validateWebhookUrl(typed); } catch { return show(options, 'Escribe una dirección completa, que empiece por https://'); }
+        writeWebhookOptions(current.dir, options);
+        if (typed) writeSessionWebhook(current.dir, typed);
+        return panel(`Webhook de ${label} guardado.`);
+      }
+      default: return show(current.options);
+    }
+  }
+
   async function listSessions(): Promise<PanelSession[]> {
     const data = await callBridge('list_sessions');
     return (data.sessions as Array<Record<string, any>>)
       .map(s => ({ name: String(s.session), label: sessionLabel(String(s.session), baseDir), account: s.own_number as string | undefined, connected: !!s.logged_in }))
       // Every store has "default", even when nobody uses it.
-      .filter(s => s.account || s.name !== 'default' || s.label !== 'default');
+      .filter(s => s.account || s.name !== 'default' || s.label !== 'default')
+      .map(s => ({ ...s, webhook: webhookOf(s.name)?.url }));
   }
 
   async function panel(notice?: string, error?: string): Promise<Response> {
@@ -107,6 +160,28 @@ export function createPanel(deps: Deps) {
     try { sessions = await listSessions(); } catch { error ??= 'El puente de WhatsApp no responde. Vuelve a cargar la página en unos segundos.'; }
     const grants = store.listGrants().map(g => ({ ...g, labels: Object.keys(g.sessions).map(name => sessionLabel(name, baseDir)) }));
     return panelPage({ sessions, grants, url: `${origin}/mcp`, username: store.getAdmin()!.username, notice, error });
+  }
+
+  /** Every linked session, plus those of the access that are not linked now, so saving does not lose them. */
+  function accessOptions(granted: GrantedSessions) {
+    const linked = linkedSessions(baseDir);
+    const missing = Object.entries(granted).filter(([name]) => !linked.some(s => s.name === name))
+      .map(([name, account]) => ({ name, account, label: sessionLabel(name, baseDir) }));
+    // A session that now has another number is not marked: the access was for the previous one.
+    return [...linked, ...missing].map(s => ({ ...s, granted: Object.hasOwn(granted, s.name) && granted[s.name] === s.account }));
+  }
+
+  async function changeAccess(form: URLSearchParams): Promise<Response> {
+    const grant = store.getGrant(form.get('id') ?? '');
+    if (!grant) return panel(undefined, 'Ese acceso ya no existe.');
+    const step = form.get('step');
+    if (step === 'revoke') { store.revoke(grant.id); return go('/'); }
+    const options = accessOptions(grant.sessions);
+    if (step !== 'save') return editAccessPage(grant, options);
+    const chosen = options.filter(s => form.getAll('session').includes(s.name));
+    if (!chosen.length) return editAccessPage(grant, options, 'Marca al menos una sesión. Para quitarle todas, usa Revocar en el panel.');
+    if (!store.setGrantSessions(grant.id, Object.fromEntries(chosen.map(s => [s.name, s.account])))) return panel(undefined, 'Ese acceso ya no existe.');
+    return panel(`${grant.client_name} ahora accede solo a: ${chosen.map(s => s.label).join(', ')}.`);
   }
 
   async function pairing(name: string): Promise<Response> {
@@ -141,7 +216,7 @@ export function createPanel(deps: Deps) {
     async handle(request: Request, ip: string): Promise<Response | undefined> {
       const url = new URL(request.url);
       const route = `${request.method} ${url.pathname}`;
-      if (!['GET /', 'GET /setup', 'POST /setup', 'GET /login', 'POST /login', 'POST /logout', 'POST /sessions', 'POST /access', 'POST /password'].includes(route)) return undefined;
+      if (!['GET /', 'GET /setup', 'POST /setup', 'GET /login', 'POST /login', 'POST /logout', 'POST /sessions', 'POST /access', 'POST /webhooks', 'POST /password'].includes(route)) return undefined;
       if (request.method === 'POST' && request.headers.get('origin') !== origin) return errorPage('Solicitud no válida.', 403);
       if (url.pathname === '/setup') return setup(request, ip);
       if (!store.getAdmin()) return go('/setup');
@@ -162,7 +237,8 @@ export function createPanel(deps: Deps) {
       if (!form) return errorPage('Solicitud no válida.');
       switch (route) {
         case 'POST /logout': admin.closeBrowser(secret); return go('/', cookies.set('panel', '', 0));
-        case 'POST /access': store.revoke(form.get('id') ?? ''); return go('/');
+        case 'POST /webhooks': return webhooks(form);
+        case 'POST /access': return changeAccess(form);
         case 'POST /password': {
           const error = await admin.changePassword(form.get('current') ?? '', form.get('password') ?? '', form.get('repeated') ?? '', ip);
           return error ? panel(undefined, error) : enter();

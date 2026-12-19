@@ -36,14 +36,18 @@ export function accountOfStore(dir: string): string | undefined {
 export type RemoteAccess = ReturnType<typeof createRemoteAccess>;
 
 export function createRemoteAccess(
-  grant: { id: string; sessions: GrantedSessions },
+  grantId: string,
+  /** Read on every call: the administrator can change the sessions while a client is connected. */
+  currentSessions: () => GrantedSessions,
   files: RemoteFiles,
   baseDir = defaultStoreDir,
 ) {
-  const names = Object.keys(grant.sessions).sort();
+  const sessionNames = () => Object.keys(currentSessions()).sort();
 
   function resolveSession(raw: unknown): string {
     if (raw !== undefined && typeof raw !== 'string') throw new Error('Sesión no válida.');
+    const granted = currentSessions();
+    const names = Object.keys(granted).sort();
     let name = canonicalSessionName(raw, baseDir);
     if (!name) {
       const preferred = readSessionsRegistry(baseDir).default_session;
@@ -52,22 +56,22 @@ export function createRemoteAccess(
       else throw new Error(`Indica session: ${names.join(', ')}.`);
     }
     if (!names.includes(name)) {
-      throw new Error(`Esta conexión no tiene acceso a esa sesión. Autorizadas: ${names.join(', ')}. Para agregar otra, vuelve a conectar e inicia sesión.`);
+      throw new Error(`Esta conexión no tiene acceso a esa sesión. Autorizadas: ${names.join(', ')}. El administrador puede agregar otra en el panel.`);
     }
     // The grant is for the number that was linked then, not for whatever is linked under that name later.
     if (!Object.hasOwn(readSessionsRegistry(baseDir).sessions, name)
-      || accountOfStore(resolveSessionStoreDir(name, baseDir).dir) !== grant.sessions[name]) {
-      throw new Error(`La sesión "${name}" ya no está enlazada al número que se autorizó. Vuelve a conectar e inicia sesión.`);
+      || accountOfStore(resolveSessionStoreDir(name, baseDir).dir) !== granted[name]) {
+      throw new Error(`La sesión "${name}" ya no está enlazada al número que se autorizó. El administrador puede autorizarla de nuevo en el panel.`);
     }
     return name;
   }
 
   return {
-    grantId: grant.id,
+    grantId,
     files,
     resolveSession,
-    instructions: () => `Remote connection. Authorized sessions: ${names.join(', ')}. Server file paths are not available: to send a file call file_upload first and pass its media_path; download_media returns a temporary url.`,
-    list: () => names.map(session => {
+    instructions: () => `Remote connection. Authorized sessions when connecting: ${sessionNames().join(', ')} (the sessions tool gives the current ones). Server file paths are not available: to send a file call file_upload first and pass its media_path; download_media returns a temporary url.`,
+    list: () => sessionNames().map(session => {
       try { resolveSession(session); return { session, available: true }; } catch { return { session, available: false }; }
     }),
 
@@ -84,7 +88,7 @@ export function createRemoteAccess(
           if (value === '') continue;
           const transcoded = out.action === 'send_sticker' || key === 'audio_path' || !!params.voice_note || !!params.gif
             || extname(String(value)).toLowerCase() === '.gif';
-          params[key] = files.resolveUpload(grant.id, value, transcoded);
+          params[key] = files.resolveUpload(grantId, value, transcoded);
         }
       }
       return { ...out, params };
@@ -96,7 +100,7 @@ export function createRemoteAccess(
         const status = (output ?? {}) as Record<string, unknown>;
         return { session: input.session, connected: !!status.connected, logged_in: !!status.logged_in };
       }
-      if (tool === 'message_action' && input.action === 'download_media') return toLinks(output);
+      if (tool === 'message_action' && input.action === 'download_media') return toLinks(output, input.session);
       return output;
     },
 
@@ -106,12 +110,12 @@ export function createRemoteAccess(
     },
   };
 
-  function toLinks(value: unknown): unknown {
-    if (Array.isArray(value)) return value.map(toLinks);
+  function toLinks(value: unknown, session: string): unknown {
+    if (Array.isArray(value)) return value.map(item => toLinks(item, session));
     if (!value || typeof value !== 'object') return value;
     return Object.fromEntries(Object.entries(value).map(([key, item]) => {
-      if (!isPathParam(key)) return [key, toLinks(item)];
-      return [key.replace(/path$/i, 'url'), typeof item === 'string' && item ? files.createDownload(grant.id, item) : null];
+      if (!isPathParam(key)) return [key, toLinks(item, session)];
+      return [key.replace(/path$/i, 'url'), typeof item === 'string' && item ? files.createDownload(grantId, session, item) : null];
     }));
   }
 }

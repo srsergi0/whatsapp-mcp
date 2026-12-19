@@ -6,8 +6,9 @@ import { join } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/server';
 import { clientIp, createRemoteHandler, redirectMatches, validRedirectUri, visitorKey } from './remote';
 import { cleanName } from './remote-login';
+import { readSessionWebhook, readWebhookOptions } from './session-webhook';
 import { clearSessionsRegistryCache } from './sessions';
-import { ACCOUNTS, ADMIN, makeStore, oauthClient, pkce, REDIRECT } from './remote-testkit';
+import { ACCOUNTS, ADMIN, linkAccount, makeStore, oauthClient, pkce, REDIRECT } from './remote-testkit';
 
 const ORIGIN = 'https://wa.example.com';
 const created: string[] = [];
@@ -362,8 +363,111 @@ describe('administrator', () => {
     const { tokens } = await client.signIn(['default']);
     const { grant } = remote.store.verifyAccess(tokens.access_token)!;
     expect(await home()).toContain(grant.id);
-    await post('/access', { id: grant.id });
+    await post('/access', { step: 'revoke', id: grant.id });
     expect(remote.store.verifyAccess(tokens.access_token)).toBeUndefined();
+  });
+
+  test('the sessions of one access change without touching the others', async () => {
+    const [first, second] = [await client.signIn(['default', 'empresa']), await client.signIn(['default', 'empresa'])];
+    const grantOf = (a: typeof first) => remote.store.verifyAccess(a.tokens.access_token)!.grant;
+    const edit = await (await post('/access', { step: 'edit', id: grantOf(first).id })).text();
+    expect(edit.match(/ checked/g)).toHaveLength(2);
+    expect(await (await post('/access', { step: 'save', id: grantOf(first).id, session: 'default' })).text()).toContain('solo a: personal');
+    await post('/access', { step: 'save', id: grantOf(second).id, session: 'empresa' });
+    expect(grantOf(first).sessions).toEqual({ default: ACCOUNTS.default });
+    expect(grantOf(second).sessions).toEqual({ empresa: ACCOUNTS.empresa });
+    // Renewing the token keeps the change.
+    const renewed = await (await client.token({ grant_type: 'refresh_token', refresh_token: first.tokens.refresh_token, client_id: first.clientId })).json() as any;
+    expect(remote.store.verifyAccess(renewed.access_token)!.grant.sessions).toEqual({ default: ACCOUNTS.default });
+  });
+
+  test('an edit needs the panel and at least one real session', async () => {
+    const { tokens } = await client.signIn(['default']);
+    const grant = () => remote.store.verifyAccess(tokens.access_token)!.grant;
+    const id = grant().id;
+    await post('/access', { step: 'save', id, session: 'empresa' }, { Cookie: '' });
+    expect((await post('/access', { step: 'save', id, session: 'empresa' }, { Origin: 'https://evil.com' })).status).toBe(403);
+    for (const form of [{}, { session: 'fantasma' }, { session: '__proto__' }]) {
+      expect(await (await post('/access', { step: 'save', id, ...form })).text()).toContain('Marca al menos una');
+    }
+    expect(grant().sessions).toEqual({ default: ACCOUNTS.default });
+    expect(await (await post('/access', { step: 'save', id: 'otro', session: 'empresa' })).text()).toContain('ya no existe');
+  });
+
+  test('a session linked to another number is not marked until the administrator does it', async () => {
+    const { tokens } = await client.signIn(['empresa']);
+    const grant = () => remote.store.verifyAccess(tokens.access_token)!.grant;
+    linkAccount(store.dirs.empresa, '51900000333');
+    expect(await (await post('/access', { step: 'edit', id: grant().id })).text()).not.toContain(' checked');
+    await post('/access', { step: 'save', id: grant().id, session: 'empresa' });
+    expect(grant().sessions).toEqual({ empresa: '51900000333' });
+  });
+
+  describe('webhooks', () => {
+    const SECRET = 'https://hooks.example.com/in/wh_ab12/clave-secreta?k=otra';
+    const GROUP = '120363000000000001@g.us';
+    const save = (form: Record<string, string> = {}, headers = {}) => post('/webhooks', { step: 'save', name: 'empresa', ...form }, headers);
+
+    test('created, seen only masked, edited and removed, the same one the MCP uses', async () => {
+      const { empresa } = store.dirs;
+      expect(await (await save({ url: SECRET, include_from_me: '1' })).text()).toContain('Webhook de empresa guardado');
+      expect(readSessionWebhook(empresa)).toBe(SECRET);
+      expect(readWebhookOptions(empresa)).toEqual({ include_from_me: true, ignore_groups: false, allow_groups: [] });
+      expect(statSync(join(empresa, 'webhook.json')).mode & 0o077).toBe(0);
+      expect(readSessionWebhook(store.dirs.default)).toBeUndefined();
+
+      const pages = await home() + await (await post('/webhooks', { step: 'edit', name: 'empresa' })).text() + await (await post('/webhooks', { step: 'remove', name: 'empresa' })).text();
+      expect(pages).toContain('hooks.example.com/…/wh_ab12/…');
+      expect(pages).not.toContain('clave-secreta');
+      expect(pages).not.toContain('k=otra');
+
+      await save({ url: '', ignore_groups: '1', group: GROUP }); // empty: the address stays
+      expect(readSessionWebhook(empresa)).toBe(SECRET);
+      expect(readWebhookOptions(empresa)).toEqual({ include_from_me: false, ignore_groups: true, allow_groups: [GROUP] });
+      await save({ url: 'https://otro.example.com/x' });
+      expect(readSessionWebhook(empresa)).toBe('https://otro.example.com/x');
+
+      await post('/webhooks', { step: 'remove', name: 'empresa' });
+      expect(readSessionWebhook(empresa)).toBeDefined(); // asks first
+      await post('/webhooks', { step: 'remove-confirmed', name: 'empresa' });
+      expect(readSessionWebhook(empresa)).toBeUndefined();
+    });
+
+    test('a wrong form changes nothing', async () => {
+      const { empresa } = store.dirs;
+      await save({ url: SECRET });
+      for (const form of [{ url: 'javascript:alert(1)' }, { url: 'hola' }, { url: 'https://a.com', group: '519@s.whatsapp.net' }]) {
+        expect((await (await save({ ...form, ignore_groups: '1' })).text())).toContain('role="alert"');
+      }
+      expect(readSessionWebhook(empresa)).toBe(SECRET);
+      expect(readWebhookOptions(empresa).ignore_groups).toBe(false);
+      expect(await (await post('/webhooks', { step: 'save', name: 'default' })).text()).toContain('Escribe la dirección');
+      for (const name of ['../empresa', 'fantasma', '__proto__', '']) {
+        expect(await (await save({ name, url: SECRET })).text()).toContain('no existe');
+      }
+    });
+
+    test('only the signed-in administrator', async () => {
+      const { tokens } = await client.signIn(['empresa']);
+      const attempts: Array<Record<string, string>> = [{ Cookie: '' }, { Cookie: '', Authorization: `Bearer ${tokens.access_token}` }, { Origin: 'https://evil.com' }];
+      for (const step of ['edit', 'save', 'remove-confirmed']) {
+        for (const headers of attempts) {
+          const res = await save({ step, url: SECRET }, headers);
+          expect([303, 403]).toContain(res.status);
+          expect(await res.text()).not.toContain('Webhook de');
+        }
+      }
+      expect(readSessionWebhook(store.dirs.empresa)).toBeUndefined();
+    });
+
+    test('groups are offered by name', async () => {
+      const db = new Database(join(store.dirs.empresa, 'messages.db'));
+      db.run('INSERT INTO chats VALUES (?, ?, ?)', [GROUP, 'Equipo <b>', '2026-01-01']);
+      db.close();
+      const html = await (await post('/webhooks', { step: 'edit', name: 'empresa' })).text();
+      expect(html).toContain('Equipo &#60;b&#62;');
+      expect(html).toContain(GROUP);
+    });
   });
 
   test('a new password signs out the other browsers', async () => {

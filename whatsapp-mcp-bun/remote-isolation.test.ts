@@ -85,13 +85,15 @@ async function connect(token: string) {
   };
 }
 
+let panelCookie = '';
 let grants: Record<'personal' | 'empresa' | 'both', { token: string; mcp: Awaited<ReturnType<typeof connect>> }>;
 test('sign in: one access per account and one with both', async () => {
   const open = async (sessions: string[]) => {
     const { tokens } = await oauth().signIn(sessions);
     return { token: tokens.access_token, mcp: await connect(tokens.access_token) };
   };
-  expect(await oauth().setup()).toContain('wa_panel=');
+  panelCookie = await oauth().setup();
+  expect(panelCookie).toContain('wa_panel=');
   grants = {
     personal: await open(['default']),
     empresa: await open(['empresa']),
@@ -250,6 +252,34 @@ describe('server files', () => {
     expect(Buffer.from(await res.arrayBuffer())).toEqual(PDF);
     expect(res.headers.get('content-disposition')).toStartWith('attachment');
     expect((await http('/files/' + 'a'.repeat(43))).status).toBe(404);
+  });
+});
+
+describe('editing an access in the panel', () => {
+  const panel = (form: string[][]) => http('/access', {
+    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: panelCookie, Origin: origin }, body: new URLSearchParams(form).toString(),
+  });
+
+  test('a connected client loses and gains sessions at once, without reconnecting', async () => {
+    const { mcp } = grants.both;
+    const read = (session: string) => mcp.call('get_messages', { session, query: 'secreto' });
+    const ids = [...(await (await http('/', { headers: { Cookie: panelCookie } })).text()).matchAll(/name="id" value="([^"]+)"/g)].map(m => m[1]);
+    const pages = await Promise.all(ids.map(async id => ({ id, html: await (await panel([['step', 'edit'], ['id', id]])).text() })));
+    const { id } = pages.find(p => p.html.match(/ checked/g)?.length === 2)!;
+    const { url } = JSON.parse((await mcp.call('message_action', { action: 'download_media', session: 'empresa', detail: true, params: { chat_jid: EMPRESA_CHAT, message_id: 'MSGEMPRESA0001' } })).text);
+    expect((await http(new URL(url).pathname)).status).toBe(200);
+
+    expect((await panel([['step', 'save'], ['id', id], ['session', 'default']])).status).toBe(200);
+    const denied = await read('empresa');
+    expect(denied.error).toBe(true);
+    expect(denied.text).not.toContain('secreto-de-empresa');
+    expect((await http(new URL(url).pathname)).status).toBe(404);
+    expect((await mcp.call('sessions')).text).not.toContain('empresa');
+    expect((await mcp.call('get_messages', { query: 'secreto' })).text).toContain('secreto-de-default');
+    expect((await grants.empresa.mcp.call('get_messages', { query: 'secreto' })).text).toContain('secreto-de-empresa');
+
+    await panel([['step', 'save'], ['id', id], ['session', 'default'], ['session', 'empresa']]);
+    expect((await read('empresa')).text).toContain('secreto-de-empresa');
   });
 });
 

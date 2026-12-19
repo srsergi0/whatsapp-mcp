@@ -1,5 +1,6 @@
 import type { Grant } from './oauth-store';
 import { MIN_PASSWORD } from './remote-admin';
+import type { WebhookOptions } from './session-webhook';
 import { type AuthorizeRequest, type Login, redirectTarget } from './remote-login';
 
 const escape = (text: string) => text.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
@@ -31,10 +32,13 @@ code{font:.92em ui-monospace,monospace;color:var(--ink);overflow-wrap:anywhere}
 li{align-items:center}
 li div{min-width:0;overflow-wrap:anywhere}
 li div span{display:block;font-size:.92rem}
-li button{width:auto;min-height:40px;padding:0 14px;margin:0!important}
+li button{white-space:nowrap;width:auto;min-height:40px;padding:0 14px;margin:0!important}
 li label{display:flex;gap:12px;align-items:center;width:100%;min-height:32px;margin:0;cursor:pointer}
 li label span{margin-left:auto}
-input[type=checkbox]{width:20px;height:20px;accent-color:var(--main)}
+input[type=checkbox]{flex:none;width:20px;height:20px;accent-color:var(--main)}
+.actions{display:flex;gap:8px;flex:none}
+@media(max-width:480px){.actions{flex-direction:column}.actions button{width:100%}}
+.groups{max-height:300px;overflow:auto}
 .notice{color:var(--main);font-weight:600}
 summary{cursor:pointer;font-weight:600;margin-bottom:12px}
 section{margin-top:22px;padding-top:20px;border-top:1px solid var(--line)}
@@ -94,18 +98,21 @@ export function signInPage(error?: string): Response {
   return respond('Iniciar sesión', `<h1>Iniciar sesión</h1>${alertOf(error)}${formTo('/login', credentials() + button('signin', 'Entrar'))}`);
 }
 
-export type PanelSession = { name: string; label: string; account?: string; connected: boolean };
+export type PanelSession = { name: string; label: string; account?: string; connected: boolean; webhook?: string };
 type Panel = {
   sessions: PanelSession[]; grants: Array<Grant & { labels: string[] }>; url: string; username: string; notice?: string; error?: string;
 };
 
 const phoneField = () => field('phone', 'Número de WhatsApp, con código de país', 'type="tel" inputmode="tel" maxlength="24" autocomplete="off"');
 
+const when = (seconds: number) => new Date(seconds * 1000).toLocaleString('es', { dateStyle: 'medium', timeStyle: 'short' });
+
 export function panelPage({ sessions, grants, url, username, notice, error }: Panel): Response {
-  const sessionRow = (s: PanelSession) => `<li><div>${escape(s.label)}<span>${s.connected ? `Conectada, +${escape(s.account ?? '')}` : s.account ? `Sin conexión, +${escape(s.account)}` : 'Sin enlazar'}</span></div>`
-    + (s.name === 'default' ? '' : formTo('/sessions', hidden('name', s.name) + button('remove', 'Quitar', true))) + '</li>';
-  const grantRow = (g: Panel['grants'][number]) => `<li><div>${escape(g.client_name)}<span>${g.labels.map(escape).join(', ')}. Último uso: ${new Date(g.last_used_at * 1000).toLocaleString('es', { dateStyle: 'medium', timeStyle: 'short' })}</span></div>`
-    + formTo('/access', hidden('id', g.id) + button('revoke', 'Revocar', true)) + '</li>';
+  const sessionRow = (s: PanelSession) => `<li><div>${escape(s.label)}<span>${s.connected ? `Conectada, +${escape(s.account ?? '')}` : s.account ? `Sin conexión, +${escape(s.account)}` : 'Sin enlazar'}</span><span>${s.webhook ? `Webhook: ${escape(s.webhook)}` : 'Sin webhook'}</span></div><div class="actions">`
+    + formTo('/webhooks', hidden('name', s.name) + button('edit', 'Webhook', true))
+    + (s.name === 'default' ? '' : formTo('/sessions', hidden('name', s.name) + button('remove', 'Quitar', true))) + '</div></li>';
+  const grantRow = (g: Panel['grants'][number]) => `<li><div>${escape(g.client_name)}<span>${g.labels.map(escape).join(', ')}</span><span>Conectada: ${when(g.created_at)}</span><span>Último uso: ${when(g.last_used_at)}</span></div>`
+    + formTo('/access', `${hidden('id', g.id)}<div class="actions">${button('edit', 'Editar', true)}${button('revoke', 'Revocar', true)}</div>`) + '</li>';
   return respond('WhatsApp MCP', `<h1>Sesiones de WhatsApp</h1>${notice ? `<p class="notice" role="status">${escape(notice)}</p>` : ''}${alertOf(error)}
     ${sessions.length ? `<ul>${sessions.map(sessionRow).join('')}</ul>` : '<p>Todavía no hay ninguna. Enlaza la primera aquí abajo.</p>'}
     <h2>Enlazar un WhatsApp</h2>
@@ -132,15 +139,47 @@ export function confirmRemovePage(name: string, label: string): Response {
     ${formTo('/sessions', hidden('name', name) + button('remove-confirmed', 'Quitar sesión'))}<form method="get" action="/"><button class="alt">Cancelar</button></form>`);
 }
 
+export type GroupOption = { jid: string; name: string; allowed: boolean };
+type Webhook = { name: string; label: string; url?: string; own: boolean; options: WebhookOptions; groups: GroupOption[]; error?: string };
+
+export function webhookPage({ name, label, url, own, options, groups, error }: Webhook): Response {
+  const check = (field: string, text: string, checked: boolean, value = '1') =>
+    `<li><label><input type="checkbox" name="${field}" value="${escape(value)}"${checked ? ' checked' : ''}>${escape(text)}</label></li>`;
+  const now = own ? `<p>Ahora envía a <b>${escape(url!)}</b>. La dirección se muestra recortada porque puede incluir una clave.</p>`
+    : url ? `<p>Ahora usa el webhook general del servidor, <b>${escape(url)}</b>. Si guardas uno aquí, esta sesión usará solo el suyo.</p>` : '';
+  return respond('Webhook', `<h1>Webhook de ${escape(label)}</h1>
+    <p>Cada mensaje nuevo que reciba esta sesión se envía a esta dirección, con su contenido.</p>${now}${alertOf(error)}`
+    + formTo('/webhooks', `${hidden('name', name)}<label for="url">${own ? 'Dirección nueva, vacía para conservar la actual' : 'Dirección'}</label>
+      <input id="url" name="url" type="url" maxlength="2000" autocomplete="off" spellcheck="false" placeholder="https://"${own ? '' : ' required'}>
+      <ul>${check('include_from_me', 'Enviar también lo que escribo desde mi teléfono', options.include_from_me)}${check('ignore_groups', 'No enviar mensajes de grupos', options.ignore_groups)}</ul>
+      ${groups.length ? `<details${options.allow_groups.length ? ' open' : ''}><summary>Grupos que sí se envían aunque los demás no</summary><ul class="groups">${groups.map(g => check('group', g.name, g.allowed, g.jid)).join('')}</ul></details>` : ''}
+      ${button('save', 'Guardar')}${own ? button('remove', 'Borrar webhook', true) : ''}`)
+    + '<form method="get" action="/"><button class="alt">Cancelar</button></form>');
+}
+
+export function confirmRemoveWebhookPage(name: string, label: string, url: string): Response {
+  return respond('Borrar webhook', `<h1>¿Borrar el webhook de ${escape(label)}?</h1><p>Dejará de enviar mensajes a <b>${escape(url)}</b>. Para volver a crearlo necesitarás la dirección completa.</p>
+    ${formTo('/webhooks', hidden('name', name) + button('remove-confirmed', 'Borrar webhook'))}<form method="get" action="/"><button class="alt">Cancelar</button></form>`);
+}
+
+type SessionOption = { name: string; label: string; account: string };
+const sessionOption = (s: SessionOption, checked: boolean) => `<li><label><input type="checkbox" name="session" value="${escape(s.name)}"${checked ? ' checked' : ''}>${escape(s.label)}<span>termina en ${escape(s.account.slice(-3))}</span></label></li>`;
+
+export function editAccessPage(grant: Grant, sessions: Array<SessionOption & { granted: boolean }>, error?: string): Response {
+  return respond('Editar acceso', `<h1>Sesiones de ${escape(grant.client_name)}</h1>
+    <p>Conectada: ${when(grant.created_at)}. El cambio vale de inmediato, sin volver a conectar.</p>${alertOf(error)}
+    ${formTo('/access', `${hidden('id', grant.id)}<ul>${sessions.map(s => sessionOption(s, s.granted)).join('')}</ul>${button('save', 'Guardar')}`)}
+    <form method="get" action="/"><button class="alt">Cancelar</button></form>`);
+}
+
 /** An application asks for access: password first, then which sessions it gets. */
-export function authorizePage(login: Login, request: AuthorizeRequest, sessions: Array<{ name: string; label: string; account: string }>, error?: string): Response {
+export function authorizePage(login: Login, request: AuthorizeRequest, sessions: SessionOption[], error?: string): Response {
   const form = (inner: string) => formTo('/authorize', hidden('login', login.id) + inner);
   const cancel = form(button('cancel', 'Cancelar', true));
-  const option = (s: typeof sessions[number]) => `<li><label><input type="checkbox" name="session" value="${escape(s.name)}"${sessions.length === 1 ? ' checked' : ''}>${escape(s.label)}<span>termina en ${escape(s.account.slice(-3))}</span></label></li>`;
   const body = !login.verified ? alertOf(error) + form(credentials() + button('signin', 'Continuar'))
     : !sessions.length ? '<p class="error" role="alert">No hay ningún WhatsApp enlazado. Enlaza uno en el panel y vuelve a conectar.</p>'
       : `<h2>¿A qué sesiones le das acceso?</h2><p>Solo podrá leer chats y enviar mensajes en las que marques.</p>${alertOf(error)}`
-        + form(`<ul>${sessions.map(option).join('')}</ul>${button('approve', 'Autorizar acceso')}`);
+        + form(`<ul>${sessions.map(s => sessionOption(s, sessions.length === 1)).join('')}</ul>${button('approve', 'Autorizar acceso')}`);
   // Browsers apply form-action to the redirect that follows the form, so the client's address is allowed too.
   const target = new URL(request.redirectUri);
   const allowed = /^https?:$/.test(target.protocol) ? target.origin : target.protocol;
