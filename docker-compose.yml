@@ -1,8 +1,7 @@
 # Guía: docs/DOCKER.md
 services:
   whatsapp:
-    build: .
-    image: whatsapp-mcp:local
+    image: ghcr.io/srsergi0/whatsapp-mcp:latest
     container_name: whatsapp-mcp   # nombre fijo: impide levantar una segunda copia por error
     init: true
     restart: unless-stopped
