@@ -414,6 +414,14 @@ func registerActionHandler(mux *http.ServeMux, sessions *SessionManager) {
 			}
 			ok("session status", data)
 
+		case "send_login_code":
+			account, err := sendLoginCode(ctx, sess, pStr(p, "text"))
+			if err != nil {
+				fail(err)
+				return
+			}
+			ok("login code sent", map[string]interface{}{"session": sess.Name, "account": account})
+
 		case "start_pairing":
 			if client.IsLoggedIn() {
 				data := map[string]interface{}{

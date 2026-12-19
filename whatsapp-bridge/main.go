@@ -253,6 +253,9 @@ func (store *MessageStore) MarkAPISent(id, chatJID string, ts time.Time) error {
 // Store a message in the database
 func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
 	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) error {
+	if isPrivateMessage(id) {
+		return nil
+	}
 	// Only store if there's actual content or media
 	if content == "" && mediaType == "" {
 		return nil
@@ -788,6 +791,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 
 // handleMessageWithHooks persists a live incoming message and dispatches matching real-time event hooks.
 func handleMessageWithHooks(client *whatsmeow.Client, messageStore *MessageStore, sessionName string, hooks *HookManager, msg *events.Message, logger waLog.Logger) {
+	if isPrivateMessage(string(msg.Info.ID)) {
+		return
+	}
 	// Save message to database
 	chatJID := msg.Info.Chat.String()
 	sender := msg.Info.Sender.ToNonAD().String()

@@ -1,0 +1,7 @@
+#!/bin/sh
+cd /app/whatsapp-mcp-bun || exit 1
+case "${1:-}" in
+  access) exec bun remote-grants.ts list ;;
+  revoke) shift; exec bun remote-grants.ts revoke "$@" ;;
+  *) exec bun admin.ts "$@" ;;
+esac

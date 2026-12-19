@@ -315,6 +315,9 @@ func (m *pairingManager) requestPairingCode(client *whatsmeow.Client, phone stri
 	}
 	// Give the websocket a brief moment to establish before requesting the pairing code
 	time.Sleep(1500 * time.Millisecond)
+	if client.Store.ID != nil && client.IsLoggedIn() {
+		return "", fmt.Errorf("WhatsApp is already logged in") // removed session added back: its link was still valid
+	}
 
 	code, err := client.PairPhone(context.Background(), digits, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
 	if err != nil {
