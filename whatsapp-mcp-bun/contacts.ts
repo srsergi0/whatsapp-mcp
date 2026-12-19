@@ -97,6 +97,12 @@ export function readContactDirectory(dir = storeDir) {
     return known?.size === 1 ? [...known][0] : jid;
   }
 
+  // WhatsApp keeps one chat per phone number and another per LID of the same person.
+  function samePerson(value: string): string[] {
+    const id = canonical(value);
+    return [...new Set([bareJid(value), id, ...[...aliases].filter(([, pn]) => pn === id).map(([lid]) => lid)])];
+  }
+
   const records: ContactRecord[] = [];
   for (const [jid, contactNames] of names) {
     records.push({ jid, names: contactNames, nameQuality: quality.get(jid) ?? 3 });
@@ -106,6 +112,7 @@ export function readContactDirectory(dir = storeDir) {
     aliases,
     records,
     canonical,
+    samePerson,
     name: (jid: string) => names.get(canonical(jid))?.[0],
     matches: (jid: string, query: string) => {
       const id = canonical(jid);
@@ -120,6 +127,6 @@ export function readContactDirectory(dir = storeDir) {
 }
 
 export function readContacts(dir = storeDir) {
-  const { canonical, name, matches } = readContactDirectory(dir);
-  return { canonical, name, matches };
+  const { canonical, samePerson, name, matches } = readContactDirectory(dir);
+  return { canonical, samePerson, name, matches };
 }

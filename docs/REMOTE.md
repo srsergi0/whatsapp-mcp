@@ -60,7 +60,23 @@ Desde la terminal, para crearlo o si olvidaste la contraseña: `bun admin.ts adm
 - Cada aplicación ve solo las sesiones marcadas y queda atada al número: si la sesión se enlaza a otro número, deja de servir.
 - Cambiar la contraseña no quita los accesos ya dados: revócalos en el panel.
 - No están disponibles para las aplicaciones: enlazar, crear o borrar sesiones, webhooks, hooks ni actualizaciones.
-- Los archivos del servidor no son accesibles. Para enviar uno, `file_upload` da un enlace de subida (o acepta base64) y un `media_path`; `download_media` devuelve un enlace. Vencen en 10 minutos.
+- Los archivos del servidor no son accesibles. Para enviar uno, `file_upload` da un enlace de subida (o acepta base64) y un `media_path`; `download_media` devuelve un enlace que no pide contraseña. Vencen en 10 minutos.
+
+## Leer los archivos que llegan
+
+Puedes pedir «revisa los documentos que me mandó Ana»: `download_media` incluye el contenido en la respuesta, sin que la aplicación tenga que abrir el enlace.
+
+| Archivo | Qué recibe la aplicación |
+| --- | --- |
+| Imágenes y stickers | La imagen, reducida a 1568 px como máximo |
+| PDF | El texto por página; las páginas escaneadas, como imagen |
+| Word, Excel, PowerPoint, LibreOffice | El texto |
+| Texto, CSV, JSON, XML… | El texto |
+| Audio, video, `.doc`, `.xls`, `.rtf` y otros | Solo el enlace. Este servidor no transcribe audios |
+
+- Cada respuesta lleva hasta 30 000 caracteres y 6 imágenes. Si queda más, indica con qué `page` seguir.
+- Cada archivo se lee en un proceso aparte, sin las claves del servidor y con un máximo de 30 segundos.
+- Cloudflare puede rechazar (403) descargas del enlace hechas con `urllib` de Python; con `curl` funcionan.
 
 ## Ver y revocar accesos desde la terminal
 

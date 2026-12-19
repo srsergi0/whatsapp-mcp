@@ -1062,6 +1062,18 @@ func (d *MediaDownloader) GetMediaType() whatsmeow.MediaType {
 	return d.MediaType
 }
 
+// mediaDownloadKeys reports whether a file can be downloaded and returns its encryption details.
+// Channel (newsletter) files are not encrypted: they have no key, and whatsmeow expects nil for that.
+func mediaDownloadKeys(url string, mediaKey, fileSHA256, fileEncSHA256 []byte) (key, encHash []byte, complete bool) {
+	if url == "" || len(fileSHA256) == 0 || (len(mediaKey) == 0) != (len(fileEncSHA256) == 0) {
+		return nil, nil, false
+	}
+	if len(mediaKey) == 0 {
+		return nil, nil, true
+	}
+	return mediaKey, fileEncSHA256, true
+}
+
 // Function to download media from a message
 func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string) (bool, string, string, string, error) {
 	// Query the database for the message
@@ -1116,7 +1128,8 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// If we don't have all the media info we need, we can't download
-	if url == "" || len(mediaKey) == 0 || len(fileSHA256) == 0 || len(fileEncSHA256) == 0 {
+	mediaKey, fileEncSHA256, complete := mediaDownloadKeys(url, mediaKey, fileSHA256, fileEncSHA256)
+	if !complete {
 		return false, "", "", "", fmt.Errorf("incomplete media information for download")
 	}
 

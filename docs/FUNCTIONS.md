@@ -65,6 +65,9 @@ chats con el mismo nombre, usa el JID que corresponda.
     y pasa `message_ids: ["#ID1", "#ID2", ...]` en una sola llamada.
   - `save_to` acepta `"downloads"`, `"descargas"`, `"desktop"`, `"documents"` o cualquier
     carpeta/ruta local, evitando sobrescrituras cuando varios adjuntos comparten nombre.
+  - Por conexión remota no hay rutas: la respuesta trae el contenido del archivo y
+    `page` continúa un documento largo ([REMOTE.md](REMOTE.md#leer-los-archivos-que-llegan)).
+  - Si la persona tiene dos chats (teléfono y LID), se busca en ambos.
 - `group` devuelve los datos principales. En `get_group_info`, usa
   `params.view` con `admins`, `members` o `settings` según lo que necesites.
   En `get_joined_groups` (y en `search_groups`), los resultados se ordenan

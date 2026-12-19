@@ -55,6 +55,11 @@ jobs:
           docker logs smoke
           test "$ok"
           docker exec smoke ffmpeg -loglevel error -version
+          # A page without text must come out as a WebP image: checks the PDF reader and ffmpeg together.
+          printf '%s\n' '%PDF-1.4' '1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj' '2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj' \
+            '3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 300]/Contents 4 0 R>>endobj' \
+            '4 0 obj<</Length 24>>stream' '0 0 1 rg 9 9 99 99 re f ' 'endstream endobj' 'trailer<</Root 1 0 R>>' '%%EOF' > page.pdf
+          docker exec -i smoke sh -c 'cat > /tmp/page.pdf && bun read-media.js /tmp/page.pdf 1 30000 6 900000' < page.pdf | grep -q '"image/webp"'
           # The bridge removes this file only when it closes cleanly.
           docker exec smoke test -f /data/api-port
           docker stop -t 20 smoke

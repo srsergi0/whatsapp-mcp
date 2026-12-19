@@ -29,11 +29,13 @@ function read<T>(operation: (db: Database) => T, dir = storeDir): T {
   }
 }
 
-function newestIncoming(db: Database, chat: string): string | undefined {
-  return db.query<{ id: string }, [string]>(`
-    SELECT id FROM messages WHERE chat_jid = ? AND is_from_me = 0
+const placeholders = (values: string[]) => values.map(() => '?').join(', ');
+
+function newestIncoming(db: Database, chats: string[]): string | undefined {
+  return db.query<{ id: string }, string[]>(`
+    SELECT id FROM messages WHERE chat_jid IN (${placeholders(chats)}) AND is_from_me = 0
     ORDER BY julianday(timestamp) DESC, rowid DESC LIMIT 1
-  `).get(chat)?.id;
+  `).get(...chats)?.id;
 }
 
 function chatJid(chat: string, dir = storeDir): string {
@@ -48,7 +50,7 @@ function stateKey(sessionName: string, jid: string): string {
 export function guardReply(seen: ReadState, chat: string, dir = storeDir, sessionName = 'default') {
   const jid = chatJid(chat, dir);
   const key = stateKey(sessionName, jid);
-  if (seen.has(key) && existsSync(historyPathFor(dir)) && read(db => newestIncoming(db, jid), dir) !== seen.get(key)) {
+  if (seen.has(key) && existsSync(historyPathFor(dir)) && read(db => newestIncoming(db, readContacts(dir).samePerson(jid)), dir) !== seen.get(key)) {
     throw new Error('Hay mensajes nuevos en el chat. Lee los mensajes antes de responder.');
   }
 }
@@ -56,10 +58,10 @@ export function guardReply(seen: ReadState, chat: string, dir = storeDir, sessio
 function expandId(db: Database, value: string, chat?: string, dir = storeDir): string {
   if (/^#[a-z0-9]{17,}$/i.test(value)) return value.slice(1);
   if (!/^#?[a-z0-9]{5,16}$/i.test(value)) return value;
-  const jid = chat ? chatJid(chat, dir) : null;
-  const lookup = (sql: string, term: string) => db.query<{ id: string }, [string, string | null, string | null]>(
-    'SELECT DISTINCT id FROM messages WHERE ' + sql + ' AND (? IS NULL OR chat_jid = ?) LIMIT 2',
-  ).all(term, jid, jid);
+  const jids = chat ? readContacts(dir).samePerson(chatJid(chat, dir)) : [];
+  const lookup = (sql: string, term: string) => db.query<{ id: string }, string[]>(
+    'SELECT DISTINCT id FROM messages WHERE ' + sql + (jids.length ? ` AND chat_jid IN (${placeholders(jids)})` : '') + ' LIMIT 2',
+  ).all(term, ...jids);
   const suffix = value.replace(/^#/, '');
   if (!value.startsWith('#') && lookup('id = ?', value).length) return value;
   const rows = suffix.length === 8
@@ -79,6 +81,16 @@ export function resolveMessageId(value: string, chat?: string, dir = storeDir): 
     return value;
   }
   return read(db => expandId(db, value, chat, dir), dir);
+}
+
+/** The chat that holds a message: the given one, or the other chat of the same person. */
+export function chatOfMessage(id: string, chat: string, dir = storeDir): string {
+  if (!existsSync(historyPathFor(dir))) return chat;
+  const jids = readContacts(dir).samePerson(chatJid(chat, dir));
+  const found = read(db => db.query<{ chat_jid: string }, string[]>(
+    `SELECT chat_jid FROM messages WHERE id = ? AND chat_jid IN (${placeholders(jids)})`,
+  ).all(id, ...jids), dir).map(row => row.chat_jid);
+  return !found.length || found.includes(chat) ? chat : found[0];
 }
 
 const sessionOpt = z.string().trim().min(1).describe('Optional WhatsApp session name (defaults to active default session).').optional();
@@ -144,6 +156,9 @@ function resolveChat(db: Database, input: string, contacts: Contacts, dir = stor
   const exact = searchable.filter(chat => fold(chat.name) === key);
   const matches = exact.length ? exact : searchable.filter(chat => fold(chat.name).includes(key));
   if (matches.length === 1) return matches[0].jid;
+  if (matches.length && new Set(matches.map(chat => contacts.canonical(chat.jid))).size === 1) {
+    return matches.find(chat => chat.jid === contacts.canonical(chat.jid))?.jid ?? matches[0].jid;
+  }
   if (!matches.length) throw new Error('Chat no encontrado. Usa su JID o busca en inbox.');
   throw new Error('Varios chats coinciden: ' + matches.slice(0, 6).map(chat => chat.name + ' ' + chat.jid).join(', '));
 }
@@ -248,7 +263,7 @@ export type FindMediaInput = {
 export function findMediaMessages(
   input: FindMediaInput,
   dir = storeDir,
-): Array<{ id: string; filename: string; media_type: string }> {
+): Array<{ id: string; chat_jid: string; filename: string; media_type: string }> {
   const dbPath = join(dir, 'messages.db');
   if (!existsSync(dbPath)) throw new Error('No hay historial local de mensajes.');
   const limit = Math.min(20, Math.max(1, Math.trunc(input.limit ?? 1)));
@@ -274,8 +289,9 @@ export function findMediaMessages(
       return Number(contacts.matches(knownSender(stored, chat), filter));
     });
 
-    const filters: string[] = ['m.chat_jid = ?', "coalesce(m.media_type, '') != ''"];
-    const values: (string | number)[] = [jid];
+    const jids = contacts.samePerson(jid);
+    const filters: string[] = [`m.chat_jid IN (${placeholders(jids)})`, "coalesce(m.media_type, '') != ''"];
+    const values: (string | number)[] = [...jids];
     const mediaSql = buildMediaSqlFilter(input.media_type, input.filename);
     filters.push(...mediaSql.clauses);
     values.push(...mediaSql.values);
@@ -297,8 +313,8 @@ export function findMediaMessages(
       values.push(beforeTime);
     }
 
-    const rows = db.query<{ id: string; filename: string | null; media_type: string | null }, (string | number)[]>(`
-      SELECT m.id, m.filename, m.media_type
+    const rows = db.query<{ id: string; chat_jid: string; filename: string | null; media_type: string | null }, (string | number)[]>(`
+      SELECT m.id, m.chat_jid, m.filename, m.media_type
       FROM messages m
       WHERE ${filters.join(' AND ')}
       ORDER BY julianday(m.timestamp) DESC, m.rowid DESC
@@ -311,7 +327,7 @@ export function findMediaMessages(
         ? `No se encontró ningún adjunto (${hint}) en ese chat.`
         : 'No se encontró ningún adjunto en ese chat.');
     }
-    return rows.map(row => ({ id: row.id, filename: row.filename ?? '', media_type: row.media_type ?? '' }));
+    return rows.map(row => ({ id: row.id, chat_jid: row.chat_jid, filename: row.filename ?? '', media_type: row.media_type ?? '' }));
   } finally {
     db.close();
   }
@@ -320,7 +336,7 @@ export function findMediaMessages(
 export function findLatestMediaMessage(
   input: Omit<FindMediaInput, 'limit'>,
   dir = storeDir,
-): { id: string; filename: string; media_type: string } {
+): { id: string; chat_jid: string; filename: string; media_type: string } {
   return findMediaMessages({ ...input, limit: 1 }, dir)[0];
 }
 
@@ -542,6 +558,7 @@ export function createHistoryTools(seen: ReadState) {
         if (afterTime && beforeTime && afterTime >= beforeTime) throw new Error('Rango de fechas vacío.');
         const { jid, rows, incremental, tracksCursor, enrichments } = read(db => db.transaction(() => {
           const jid = chat_jid ? resolveChat(db, chat_jid, contacts, dir) : null;
+          const jids = jid ? contacts.samePerson(jid) : [];
           db.function('fold_text', { deterministic: true }, fold);
           db.function('sender_matches', { deterministic: true }, (stored: string | null, chat: string, mine: number, filter: string) => {
             if (fold(filter) === 'me' || fold(filter) === 'yo') return Number(!!mine);
@@ -552,9 +569,9 @@ export function createHistoryTools(seen: ReadState) {
           let anchor = jid && unseen_only ? cursors.get(cursorKey) : undefined;
           if (jid && after_message_id) {
             const messageId = expandId(db, after_message_id, jid, dir);
-            anchor = db.query<Cursor, [string, string]>(
-              'SELECT rowid AS row_key, julianday(timestamp) AS sort_time FROM messages WHERE chat_jid = ? AND id = ?',
-            ).get(jid, messageId) ?? undefined;
+            anchor = db.query<Cursor, string[]>(
+              `SELECT rowid AS row_key, julianday(timestamp) AS sort_time FROM messages WHERE chat_jid IN (${placeholders(jids)}) AND id = ?`,
+            ).get(...jids, messageId) ?? undefined;
             if (!anchor || anchor.sort_time === null) throw new Error('No se encontró el mensaje de referencia.');
           }
           const values: (string | number)[] = [];
@@ -564,7 +581,10 @@ export function createHistoryTools(seen: ReadState) {
             values.push(value);
           };
           const mediaSql = buildMediaSqlFilter(media_type, filename);
-          filterBy('m.chat_jid = ?', jid);
+          if (jid) {
+            filters.push(`m.chat_jid IN (${placeholders(jids)})`);
+            values.push(...jids);
+          }
           filterBy('instr(fold_text(m.content), ?) > 0', query && fold(query));
           filterBy('sender_matches(m.sender, m.chat_jid, m.is_from_me, ?) = 1', sender ? resolveChatRef(sender, dir) : undefined);
           filterBy('julianday(m.timestamp) >= julianday(?)', afterTime);
@@ -590,7 +610,7 @@ export function createHistoryTools(seen: ReadState) {
           if (jid && tracksCursor) {
             const newest = incremental ? rows[Math.min(rows.length, limit) - 1] : rows[0];
             if (newest?.sort_time != null) cursors.set(cursorKey, newest);
-            if (!incremental || rows.length <= limit) seen.set(cursorKey, newestIncoming(db, jid));
+            if (!incremental || rows.length <= limit) seen.set(cursorKey, newestIncoming(db, jids));
           }
           const enrichments = loadMessageEnrichments(db, rows.slice(0, limit), contacts);
           return { jid, rows, incremental, tracksCursor, enrichments };
@@ -615,7 +635,7 @@ export function createHistoryTools(seen: ReadState) {
         for (const row of incremental ? messages : messages.reverse()) {
           let group = groups.get(row.chat_jid);
           if (!group) {
-            group = jid === chat_jid ? [] : [row.chat_name ? row.chat_name + ' (' + row.chat_jid + ')' : row.chat_jid];
+            group = row.chat_jid === chat_jid ? [] : [row.chat_name ? row.chat_name + ' (' + row.chat_jid + ')' : row.chat_jid];
             groups.set(row.chat_jid, group);
           }
           const ts = timestamp(row.timestamp);

@@ -70,7 +70,7 @@ export function createRemoteAccess(
     grantId,
     files,
     resolveSession,
-    instructions: () => `Remote connection. Authorized sessions when connecting: ${sessionNames().join(', ')} (the sessions tool gives the current ones). Server file paths are not available: to send a file call file_upload first and pass its media_path; download_media returns a temporary url.`,
+    instructions: () => `Remote connection. Authorized sessions when connecting: ${sessionNames().join(', ')} (the sessions tool gives the current ones). Server file paths are not available: to send a file call file_upload first and pass its media_path; download_media (message_action) returns the content of the attachments, so use it to read or look at what somebody sent: images, PDFs (text, or page images when scanned), Office and text files. It also returns a temporary url that needs no login (a plain GET, e.g. curl) to save the original.`,
     list: () => sessionNames().map(session => {
       try { resolveSession(session); return { session, available: true }; } catch { return { session, available: false }; }
     }),

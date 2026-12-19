@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { clearDirectoryCache, resolveTargetRefAsync, rewriteMentionTags } from './directory';
-import { buildMediaSqlFilter, findLatestMediaMessage, findMediaMessages, loadMessageEnrichments, normalizeMediaFilters, saveDownloadedMedia } from './history';
+import { buildMediaSqlFilter, chatOfMessage, findLatestMediaMessage, findMediaMessages, loadMessageEnrichments, normalizeMediaFilters, resolveMessageId, saveDownloadedMedia } from './history';
 import { readContacts } from './contacts';
 
 const tempDirs: string[] = [];
@@ -93,6 +93,7 @@ describe('findLatestMediaMessage', () => {
 
     expect(findLatestMediaMessage({ chat_jid: 'TCEOS', filename: '.pdf' }, dir)).toEqual({
       id: 'NEW_PDF',
+      chat_jid: '120363430596318285@g.us',
       filename: 'certificate.pdf',
       media_type: 'document',
     });
@@ -100,6 +101,7 @@ describe('findLatestMediaMessage', () => {
     // Also works if caller puts "pdf" in media_type
     expect(findLatestMediaMessage({ chat_jid: 'TCEOS', media_type: 'pdf' }, dir)).toEqual({
       id: 'NEW_PDF',
+      chat_jid: '120363430596318285@g.us',
       filename: 'certificate.pdf',
       media_type: 'document',
     });
@@ -112,6 +114,28 @@ describe('findLatestMediaMessage', () => {
 
     // Throws clear error if no match
     expect(() => findLatestMediaMessage({ chat_jid: 'TCEOS', filename: '.xlsx' }, dir)).toThrow(/No se encontró ningún adjunto/);
+  });
+});
+
+describe('one person with two chats (phone number and LID)', () => {
+  test('attachments, history and IDs cover both', () => {
+    const { dir, msgDb, waDb } = makeTempStore();
+    const [phone, lid] = ['51900000001@s.whatsapp.net', '990000000000001@lid'];
+    waDb.query('INSERT INTO whatsmeow_lid_map VALUES (?, ?)').run('990000000000001', '51900000001');
+    waDb.query('INSERT INTO whatsmeow_contacts (their_jid, full_name) VALUES (?, ?)').run(phone, 'Contacto Ejemplo');
+    for (const [chat, id, day] of [[phone, 'DOCPHONE0001', '01'], [lid, 'DOCLID000002', '02'], ['51900000002@s.whatsapp.net', 'DOCOTHER0003', '03']]) {
+      msgDb.query('INSERT INTO chats VALUES (?, NULL, NULL)').run(chat);
+      msgDb.query("INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename) VALUES (?, ?, ?, '', ?, 0, 'document', 'a.pdf')")
+        .run(id, chat, chat, `2026-12-${day} 10:00:00+00:00`);
+    }
+    msgDb.close();
+    waDb.close();
+    for (const chat_jid of [phone, lid, 'Contacto Ejemplo', '51900000001']) {
+      expect(findMediaMessages({ chat_jid, limit: 5 }, dir).map(item => [item.id, item.chat_jid])).toEqual([['DOCLID000002', lid], ['DOCPHONE0001', phone]]);
+    }
+    expect(resolveMessageId('#LID000002', phone, dir)).toBe('DOCLID000002');
+    expect(chatOfMessage('DOCLID000002', phone, dir)).toBe(lid);
+    expect(chatOfMessage('DOCOTHER0003', phone, dir)).toBe(phone);
   });
 });
 

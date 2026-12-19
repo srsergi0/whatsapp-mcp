@@ -3,13 +3,13 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import catalog from './actions.json';
-import { ACCOUNTS, linkAccount, makeStore, oauthClient } from './remote-testkit';
+import { ACCOUNTS, linkAccount, makeStore, oauthClient, pdf } from './remote-testkit';
 
 const { base, dirs } = makeStore();
 const bridgeCalls: Array<{ route: string; body: any }> = [];
 const codes: Record<string, string> = {};
 const EMPRESA_CHAT = '51992220000@s.whatsapp.net';
-const PDF = Buffer.from('%PDF-1.7 contenido');
+const PDF = pdf(['Factura numero 731 a nombre de la empresa']);
 let bridge: ReturnType<typeof Bun.serve>;
 let proc: ReturnType<typeof Bun.spawn>;
 let origin = '';
@@ -252,6 +252,16 @@ describe('server files', () => {
     expect(Buffer.from(await res.arrayBuffer())).toEqual(PDF);
     expect(res.headers.get('content-disposition')).toStartWith('attachment');
     expect((await http('/files/' + 'a'.repeat(43))).status).toBe(404);
+  });
+
+  test('downloads include what the file says, only for the sessions of the access', async () => {
+    const args = { action: 'download_media', session: 'empresa', params: { chat_jid: EMPRESA_CHAT, message_id: 'MSGEMPRESA0001' } };
+    const { body } = await grants.empresa.mcp.rpc('tools/call', { name: 'message_action', arguments: args });
+    expect(body.result.content[1].text).toContain('Factura numero 731');
+    expect(JSON.stringify(body)).not.toContain(base);
+    const denied = await grants.personal.mcp.rpc('tools/call', { name: 'message_action', arguments: args });
+    expect(denied.body.result.isError).toBe(true);
+    expect(JSON.stringify(denied.body)).not.toContain('731');
   });
 });
 
