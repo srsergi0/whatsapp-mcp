@@ -4,7 +4,7 @@
 set -u
 umask 077
 
-bun index.ts --service --remote &
+bun index.js --service --remote &
 mcp=$!
 
 stop() {
