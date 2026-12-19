@@ -127,9 +127,9 @@ Deja el puente Go en ejecución y arranca una instancia del servidor MCP en modo
 bun whatsapp-mcp-bun/index.ts --http
 ```
 
-El servidor escucha en `127.0.0.1:3939` y guarda su token en `whatsapp-bridge/store/mcp-token`. Si cambias `WHATSAPP_MCP_PORT`, usa ese mismo puerto en la URL de Codex.
+El servidor escucha en `127.0.0.1:3939` y guarda su clave en `whatsapp-bridge/store/mcp-token`. La clave es nueva en cada arranque. Si cambias `WHATSAPP_MCP_PORT`, usa ese mismo puerto en la URL de Codex.
 
-En el archivo `config.toml` de Codex, registra el endpoint local sustituyendo el marcador por el contenido del archivo del token:
+En el archivo `config.toml` de Codex, registra el endpoint local sustituyendo el marcador por el contenido del archivo del token (hay que actualizarlo si reinicias el servidor; `whatsapp-mcp-proxy`, más abajo, lo lee solo, y el [modo remoto](REMOTE.md) no usa claves copiadas):
 
 ```toml
 [mcp_servers.whatsapp]

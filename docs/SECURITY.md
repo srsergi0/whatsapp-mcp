@@ -15,7 +15,9 @@ linked-device keys. Anyone with this folder can read and send as you.
   in `whatsapp-bridge/store/api-token`. Keep that token private.
 - Do **not** port-forward it, put it on a LAN interface, or tunnel it
   publicly without an authenticating reverse proxy in front.
-- The MCP server is stdio: it inherits the trust of whatever agent
+- The only mode meant to be published is `--remote` ([REMOTE.md](REMOTE.md)): OAuth behind an administrator
+  password, each access limited to the sessions chosen for it. Never tunnel port 3939 (`--http`): it gives full access.
+- Otherwise the MCP server is stdio: it inherits the trust of whatever agent
   launches it.
 
 ## Agent permissions

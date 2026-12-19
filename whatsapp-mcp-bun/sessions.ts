@@ -55,6 +55,26 @@ export function normalizeSessionRef(raw?: string): string {
 }
 
 /**
+ * Extra names for existing sessions, from WHATSAPP_SESSION_ALIASES="personal=default,ventas=empresa".
+ * A real session always wins over an alias with the same name.
+ */
+export function canonicalSessionName(raw?: string, baseDir = defaultBaseStoreDir): string {
+  const name = normalizeSessionRef(raw);
+  if (!name || Object.hasOwn(readSessionsRegistry(baseDir).sessions, name)) return name;
+  for (const pair of (process.env.WHATSAPP_SESSION_ALIASES ?? '').split(',')) {
+    const [alias, target] = pair.split('=').map(normalizeSessionRef);
+    if (alias === name && target) return target;
+  }
+  return name;
+}
+
+/** Name shown to people: the alias when the session has one. */
+export function sessionLabel(name: string, baseDir = defaultBaseStoreDir): string {
+  const aliases = (process.env.WHATSAPP_SESSION_ALIASES ?? '').split(',').map(pair => normalizeSessionRef(pair.split('=')[0]));
+  return aliases.find(alias => alias && alias !== name && canonicalSessionName(alias, baseDir) === name) ?? name;
+}
+
+/**
  * Resolves a session name (or empty/undefined -> active default session) to its isolated
  * store directory inside the shared bridge store root.
  */
@@ -63,9 +83,9 @@ export function resolveSessionStoreDir(
   baseDir = defaultBaseStoreDir,
 ): { session: string; dir: string } {
   const reg = readSessionsRegistry(baseDir);
-  const requested = normalizeSessionRef(session);
+  const requested = canonicalSessionName(session, baseDir);
   const name = requested || reg.default_session || 'default';
-  const entry = reg.sessions[name];
+  const entry = Object.hasOwn(reg.sessions, name) ? reg.sessions[name] : undefined;
   if (entry) {
     const dir = !entry.dir || entry.dir === '.' ? baseDir : join(baseDir, entry.dir);
     return { session: name, dir };

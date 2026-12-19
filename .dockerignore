@@ -1,0 +1,13 @@
+# Lista de permitidos: las claves de WhatsApp (store/), .env y las bases de datos nunca entran en la imagen.
+*
+!docker/
+!whatsapp-bridge/go.mod
+!whatsapp-bridge/go.sum
+!whatsapp-bridge/*.go
+!whatsapp-mcp-bun/*.ts
+!whatsapp-mcp-bun/*.json
+!whatsapp-mcp-bun/bun.lock
+**/*_test.go
+**/*.test.ts
+whatsapp-mcp-bun/remote-testkit.ts
+whatsapp-mcp-bun/test-setup.ts

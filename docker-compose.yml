@@ -1,0 +1,36 @@
+# Guía: docs/DOCKER.md
+services:
+  whatsapp:
+    build: .
+    image: whatsapp-mcp:local
+    container_name: whatsapp-mcp   # nombre fijo: impide levantar una segunda copia por error
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 20s
+    environment:
+      WHATSAPP_REMOTE_URL: ${WHATSAPP_REMOTE_URL:-http://127.0.0.1:3940}
+      WHATSAPP_SESSION_ALIASES: ${WHATSAPP_SESSION_ALIASES:-}
+      WHATSAPP_REMOTE_IP_HEADER: ${WHATSAPP_REMOTE_IP_HEADER:-cf-connecting-ip}
+      WHATSAPP_DEVICE_NAME: ${WHATSAPP_DEVICE_NAME:-}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - whatsapp-data:/data
+    ports:
+      - "127.0.0.1:${WHATSAPP_PORT:-3940}:3940"   # solo esta máquina; a internet, por el túnel o tu proxy
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    profiles: [tunnel]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    depends_on: [whatsapp]
+
+volumes:
+  whatsapp-data:

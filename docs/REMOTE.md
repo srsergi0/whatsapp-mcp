@@ -1,0 +1,69 @@
+# Modo remoto
+
+Permite usar las sesiones de WhatsApp de este servidor desde otra computadora, otro servidor o Claude web, sin volver a enlazar WhatsApp. No hay claves fijas: cada aplicación entra con OAuth, y el administrador elige con su contraseña qué sesiones recibe.
+
+Para levantarlo con Docker, sigue [DOCKER.md](DOCKER.md). Esto es para una instalación directa.
+
+## Configuración
+
+En `whatsapp-mcp-bun/.env.local`:
+
+```sh
+WHATSAPP_REMOTE_URL=https://tu-dominio        # dirección pública, sin ruta
+WHATSAPP_REMOTE_PORT=3940                     # opcional
+WHATSAPP_REMOTE_IP_HEADER=cf-connecting-ip    # opcional: con otro proxy, x-forwarded-for
+WHATSAPP_SESSION_ALIASES=personal=default     # opcional: otros nombres para sesiones existentes
+```
+
+```sh
+cd whatsapp-mcp-bun && bun run start:remote   # equivale a: bun index.ts --remote
+```
+
+Escucha solo en `127.0.0.1`; un túnel HTTPS (p. ej. Cloudflare) debe enviar el dominio a ese puerto conservando la cabecera `Host`. Requiere un puente con la acción `send_login_code`. Sin `WHATSAPP_REMOTE_URL` funciona en local con `http://127.0.0.1:3940/mcp`.
+
+## Conectar
+
+```sh
+claude mcp add --transport http whatsapp https://tu-dominio/mcp
+```
+
+En Claude web o escritorio: agrega un conector personalizado con la misma URL. Se abre la página de acceso: entra con el usuario administrador, marca las sesiones que recibe esa aplicación y autoriza. Para cambiar la selección, vuelve a conectar.
+
+## Panel
+
+`https://tu-dominio` pide usuario y contraseña. Ahí se enlazan sesiones con un código de emparejamiento, se quitan, y se ven y revocan las aplicaciones con acceso.
+
+El administrador se crea una sola vez, en `/setup`:
+
+| Servidor | Quién puede crearlo |
+| --- | --- |
+| Vacío | El primero que abre la página, durante una hora desde el arranque |
+| Con sesiones enlazadas | Quien reciba un código en el WhatsApp de una de ellas |
+| Con historial pero sin sesiones enlazadas | Solo desde la terminal |
+
+Desde la terminal, para crearlo o si olvidaste la contraseña: `bun admin.ts admin <usuario>`.
+
+## Reglas
+
+| | |
+| --- | --- |
+| Contraseña | 10 caracteres o más, guardada con argon2id; 10 intentos cada 15 minutos por IP y 300 en total |
+| Panel | 12 horas por navegador; cambiar la contraseña cierra los demás |
+| Código de `/setup` | 8 dígitos, un solo uso, 5 minutos, 5 intentos; 3 envíos cada 15 minutos por sesión |
+| Token de acceso | 1 hora |
+| Token de renovación | cambia en cada uso; vence tras 30 días sin usarse. Reutilizar uno antiguo anula el acceso |
+
+- **La contraseña abre todas las sesiones**: quien la tenga puede dar acceso a cualquiera. Usa una larga y única.
+- Cada aplicación ve solo las sesiones marcadas y queda atada al número: si la sesión se enlaza a otro número, deja de servir.
+- Cambiar la contraseña no quita los accesos ya dados: revócalos en el panel.
+- No están disponibles para las aplicaciones: enlazar, crear o borrar sesiones, webhooks, hooks ni actualizaciones.
+- Los archivos del servidor no son accesibles. Para enviar uno, `file_upload` da un enlace de subida (o acepta base64) y un `media_path`; `download_media` devuelve un enlace. Vencen en 10 minutos.
+
+## Ver y revocar accesos desde la terminal
+
+```sh
+cd whatsapp-mcp-bun
+bun remote-grants.ts                 # lista
+bun remote-grants.ts revoke <id>     # revoca uno, con efecto inmediato
+bun remote-grants.ts revoke --all
+```

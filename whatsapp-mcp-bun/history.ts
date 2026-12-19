@@ -324,7 +324,7 @@ export function findLatestMediaMessage(
   return findMediaMessages({ ...input, limit: 1 }, dir)[0];
 }
 
-function sanitizeOutputFilename(name: string): string {
+export function sanitizeOutputFilename(name: string): string {
   const normalized = name.trim().replaceAll('\\', '/');
   const base = normalized.split('/').filter(Boolean).pop() ?? '';
   const cleaned = base.replace(/[\x00-\x1f<>:"/\\|?*]/g, '_').trim().replace(/[. ]+$/, '');

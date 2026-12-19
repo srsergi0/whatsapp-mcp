@@ -8,6 +8,10 @@ Consulta las [herramientas disponibles](docs/FUNCTIONS.md).
 - **Auto-actualización integrada:** comprueba nuevos Releases en segundo plano (cada 6h) y actualiza código + binarios precompilados verificados con SHA-256 sin perder tu sesión (`whatsapp-bridge/store/`). También puedes actualizar al instante con la herramienta `session_update`.
 - **Vinculación por código de 8 dígitos desde el chat:** usa `session_pair(phone="...")` para vincular con tu número (preferido sobre QR para evitar problemas de visualización en terminal/chat; `method="qr"` queda como alternativa opcional).
 
+## Servidor propio con Docker
+
+Enlaza WhatsApp una vez en tu servidor y conéctate desde cualquier computadora o desde Claude web. Incluye un panel para enlazar sesiones y elegir a cuáles accede cada aplicación: [docs/DOCKER.md](docs/DOCKER.md).
+
 ## Instala con un agente de IA
 
 Solo dile a tu agente:
@@ -37,7 +41,8 @@ cd whatsapp-mcp-bun && bun run start:http   # equivale a: bun index.ts --http
 ```
 
 - **URL para pegar en Orca ("Agregar una app por URL"):** `http://127.0.0.1:3939/mcp` (también vale `http://localhost:3939/mcp`). Cambia el puerto con `WHATSAPP_MCP_PORT` (no uses `8080`: es el puerto por defecto del puente).
-- **Autenticación:** cada petición necesita la cabecera `Authorization: Bearer <token>`, con el token de `whatsapp-bridge/store/mcp-token` (se crea en el primer arranque). Sin ella responde `401`.
+- **Autenticación:** cada petición necesita la cabecera `Authorization: Bearer <token>`, con el token de `whatsapp-bridge/store/mcp-token`. La clave cambia en cada arranque: quien la lea del archivo (p. ej. `whatsapp-mcp-proxy`) no nota nada, pero una clave pegada a mano deja de valer al reiniciar. Para una conexión permanente por URL usa el [modo remoto](docs/REMOTE.md).
+- **Desde otra computadora o desde Claude web:** [modo remoto](docs/REMOTE.md) (`--remote`), con OAuth, usuario y contraseña, y acceso por sesión.
 - Sin `--http` el MCP sigue funcionando por stdio como siempre.
 
 **Webhook opcional de mensajes entrantes:** cada mensaje nuevo recibido (por defecto no los tuyos, ni el historial antiguo) se envía por `POST` como JSON:
