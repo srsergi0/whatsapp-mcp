@@ -35,8 +35,8 @@ COPY whatsapp-mcp-bun/package.json whatsapp-mcp-bun/bun.lock ./
 RUN bun install --frozen-lockfile --production
 COPY whatsapp-mcp-bun/ ./
 # Un archivo por programa, con sus dependencias dentro: no hace falta node_modules.
-RUN for program in index admin remote-grants; do bun build --target=bun --minify-whitespace --minify-syntax "$program.ts" --outfile="/out/$program.js" || exit 1; done \
- && cp package.json /out/
+RUN for program in index admin remote-grants read-media; do bun build --target=bun --minify-whitespace --minify-syntax "$program.ts" --outfile="/out/$program.js" || exit 1; done \
+ && cp package.json node_modules/@hyzyla/pdfium/dist/pdfium.wasm /out/
 
 FROM oven/bun:1.4.5-alpine
 # procps-ng: el pgrep de Alpine no reconoce el puente y no se cerraría limpio al detener el contenedor.

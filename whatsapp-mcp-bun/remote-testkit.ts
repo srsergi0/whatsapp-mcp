@@ -109,3 +109,21 @@ export function oauthClient(fetch: Fetch, codeFor: (session: string) => string |
   };
   return self;
 }
+
+/** 1×1 PNG. */
+export const PIXEL = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+
+/** PDF with one page per text; an empty text draws a rectangle instead, like a scan. */
+export function pdf(pages: string[]): Buffer {
+  const objects = ['<</Type/Catalog/Pages 2 0 R>>', `<</Type/Pages/Count ${pages.length}/Kids[${pages.map((_, i) => `${4 + i * 2} 0 R`).join(' ')}]>>`, '<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>'];
+  for (const [i, text] of pages.entries()) {
+    const lines = text.match(/.{1,90}/g) ?? [];
+    const stream = lines.length ? `BT /F1 8 Tf 9 TL 20 780 Td ${lines.map(line => `(${line}) Tj T*`).join(' ')} ET` : '0.2 0.4 0.8 rg 100 100 300 300 re f';
+    objects.push(`<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Resources<</Font<</F1 3 0 R>>>>/Contents ${5 + i * 2} 0 R>>`, `<</Length ${stream.length}>>stream\n${stream}\nendstream`);
+  }
+  let out = '%PDF-1.4\n';
+  const offsets = objects.map((body, i) => { const at = out.length; out += `${i + 1} 0 obj${body}endobj\n`; return at; });
+  const xref = out.length;
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map(at => `${String(at).padStart(10, '0')} 00000 n \n`).join('')}trailer<</Size ${objects.length + 1}/Root 1 0 R>>\nstartxref\n${xref}\n%%EOF`;
+  return Buffer.from(out, 'latin1');
+}

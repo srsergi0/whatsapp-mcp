@@ -6,11 +6,12 @@ import pkg from './package.json';
 import { bridge, ensureBridgeRunning } from './bridge';
 import { shortId } from './compact';
 import { createDirectoryTools, resolveChatRef, resolveTargetRefAsync, rewriteMentionTags, type TargetKind } from './directory';
-import { createHistoryTools, findMediaMessages, guardReply, quoteFromHistory, resolveMessageId, saveDownloadedMedia, type ReadState } from './history';
+import { chatOfMessage, createHistoryTools, findMediaMessages, guardReply, quoteFromHistory, resolveMessageId, saveDownloadedMedia, type ReadState } from './history';
 import { createHookTools } from './hooks';
 import { findActions, type Action } from './action-help';
 import { actionOutput } from './action-output';
 import { startHttpServer } from './http';
+import { mediaBlocks } from './media-content';
 import { REMOTE_TOOLS, type RemoteAccess } from './remote-access';
 import { startRemoteServer } from './remote';
 import { canonicalSessionName, clearSessionsRegistryCache, resolveSessionStoreDir } from './sessions';
@@ -37,7 +38,10 @@ function createMcpServer(access?: RemoteAccess) {
       try {
         if (access) {
           const allowed = access.prepare(name, input);
-          return text(access.finish(name, allowed, await run(allowed)));
+          const output = await run(allowed);
+          const result = text(access.finish(name, allowed, output));
+          if (name !== 'message_action' || allowed.action !== 'download_media') return result;
+          return { content: [...result.content, ...await mediaBlocks(output, allowed.params.page)] };
         }
         if (input?.session) input = { ...input, session: canonicalSessionName(input.session) };
         return text(await run(input));
@@ -247,7 +251,7 @@ function createMcpServer(access?: RemoteAccess) {
   };
 
   const groupDescriptions: Record<string, string> = {
-    message_action: 'Send/edit/forward messages & media. Common: send_message_ex(recipient,message,mentions?,mention_all?), send_file(recipient,media_path,message?,voice_note?,gif?,mentions?,mention_all?), send_sticker(chat_jid,media_path,audio_path?), reply_with_quote(quoted_message_id,message?,chat_jid?,media_path?,mentions?,mention_all?), send_reaction(chat_jid,message_id,reaction,sender?), download_media(chat_jid,message_id?,message_ids?,filename?,media_type?,limit?,after?,part?,save_to?) [batch/latest media; media_type supports "image,pdf"|"sticker"|"media"; part="audio"|"both" for audio stickers; save_to="downloads"|path]. action=help for all.',
+    message_action: 'Send/edit/forward messages & media. Common: send_message_ex(recipient,message,mentions?,mention_all?), send_file(recipient,media_path,message?,voice_note?,gif?,mentions?,mention_all?), send_sticker(chat_jid,media_path,audio_path?), reply_with_quote(quoted_message_id,message?,chat_jid?,media_path?,mentions?,mention_all?), send_reaction(chat_jid,message_id,reaction,sender?), download_media(chat_jid,message_id?,message_ids?,filename?,media_type?,limit?,after?,part?,page?,save_to?) [batch/latest media; media_type supports "image,pdf"|"sticker"|"media"; part="audio"|"both" for audio stickers; save_to="downloads"|path]. action=help for all.',
     chat_action: 'Organize chats & read state. Common: mark_messages_read(chat_jid,message_ids,sender?), mark_as_unread(chat_jid), archive_chat(chat_jid,archive?), pin_chat(chat_jid,pin?), mute_chat(chat_jid,mute?,duration_hours?). action=help for all.',
     poll: 'Polls: send_poll(chat_jid,question,options,selectable_count?), get_poll_results(poll_id,view?), vote_in_poll(chat_jid,message_id,poll_creator_jid,options).',
     account_action: 'Contacts/account/privacy. Common: is_on_whatsapp(phones), get_user_info(jid), get_profile_picture(jid), get_recent_events(limit?,type?,chat_jid?). action=help for all.',
@@ -264,7 +268,8 @@ function createMcpServer(access?: RemoteAccess) {
       session: z.string().trim().min(1).optional().describe('Optional WhatsApp session name (defaults to active default session).'),
       detail: z.boolean().default(false),
     });
-    register(group, groupDescriptions[group], schema, async ({ action, params, session, detail }) => {
+    const remoteHint = access && group === 'message_action' ? ' To read or see a received file (image, PDF, Office, text), call download_media: the answer includes its content.' : '';
+    register(group, groupDescriptions[group] + remoteHint, schema, async ({ action, params, session, detail }) => {
       if (action === 'help') {
         const selected = typeof params.action === 'string' ? params.action : undefined;
         if (!selected && typeof params.query === 'string') {
@@ -354,8 +359,8 @@ function createMcpServer(access?: RemoteAccess) {
           }
         }
         const limit = typeof args.limit === 'number' ? args.limit : 1;
-        const targetIds = explicitIds.length
-          ? explicitIds
+        const targets = explicitIds.length
+          ? explicitIds.map(id => ({ id, chat_jid: chatOfMessage(id, args.chat_jid as string, sessionDir) }))
           : findMediaMessages({
             chat_jid: args.chat_jid as string,
             filename: String(args.filename ?? ''),
@@ -365,18 +370,18 @@ function createMcpServer(access?: RemoteAccess) {
             after: String(args.after ?? ''),
             before: String(args.before ?? ''),
             limit,
-          }, sessionDir).map(item => item.id);
+          }, sessionDir);
 
         const saveTo = typeof args.save_to === 'string' ? args.save_to.trim() : '';
         const part = typeof args.part === 'string' ? args.part.trim().toLowerCase() : '';
-        const dlPayload = (messageId: string) => ({
+        const dlPayload = ({ id, chat_jid }: { id: string; chat_jid: string }) => ({
           session: activeSession,
-          chat_jid: args.chat_jid,
-          message_id: messageId,
+          chat_jid,
+          message_id: id,
           ...(part ? { part } : {}),
         });
-        if (targetIds.length === 1 && explicitIds.length <= 1 && limit <= 1) {
-          const result = await bridge('download', dlPayload(targetIds[0]));
+        if (targets.length === 1 && explicitIds.length <= 1 && limit <= 1) {
+          const result = await bridge('download', dlPayload(targets[0]));
           const finalPath = saveTo && result.path
             ? saveDownloadedMedia(result.path, result.filename ?? '', saveTo)
             : result.path;
@@ -393,9 +398,10 @@ function createMcpServer(access?: RemoteAccess) {
         const usedPaths = new Set<string>();
         const downloaded: Array<{ id: string; file: string; path: string; audio_file?: string; audio_path?: string }> = [];
         const failed: Array<{ id: string; error: string }> = [];
-        for (const id of targetIds) {
+        for (const target of targets) {
+          const { id } = target;
           try {
-            const res = await bridge('download', dlPayload(id));
+            const res = await bridge('download', dlPayload(target));
             const finalPath = saveTo && res.path
               ? saveDownloadedMedia(res.path, res.filename ?? '', saveTo, undefined, usedPaths)
               : (res.path ?? '');
@@ -414,7 +420,7 @@ function createMcpServer(access?: RemoteAccess) {
           }
         }
         if (!downloaded.length && failed.length) throw new Error(failed[0].error);
-        if (downloaded.length === 1 && !failed.length && targetIds.length === 1 && !detail) {
+        if (downloaded.length === 1 && !failed.length && targets.length === 1 && !detail) {
           const first = downloaded[0];
           return first.audio_path
             ? { file: first.file, path: first.path, audio_file: first.audio_file, audio_path: first.audio_path }

@@ -414,3 +414,26 @@ func TestReactionsQuotesAndEventResponses(t *testing.T) {
 		t.Fatalf("unexpected event response summary: %+v", res)
 	}
 }
+
+func TestMediaDownloadKeys(t *testing.T) {
+	b := []byte{1}
+	cases := []struct {
+		name               string
+		url                string
+		key, hash, encHash []byte
+		complete, nilKeys  bool
+	}{
+		{"encrypted", "u", b, b, b, true, false},
+		{"channel file without encryption", "u", []byte{}, b, []byte{}, true, true},
+		{"no url", "", b, b, b, false, true},
+		{"no hash to verify the file", "u", nil, nil, nil, false, true},
+		{"key without encrypted hash", "u", b, b, nil, false, true},
+		{"encrypted hash without key", "u", nil, b, b, false, true},
+	}
+	for _, tc := range cases {
+		key, encHash, complete := mediaDownloadKeys(tc.url, tc.key, tc.hash, tc.encHash)
+		if complete != tc.complete || (key == nil) != tc.nilKeys || (encHash == nil) != tc.nilKeys {
+			t.Errorf("%s: got key=%v encHash=%v complete=%v", tc.name, key, encHash, complete)
+		}
+	}
+}
