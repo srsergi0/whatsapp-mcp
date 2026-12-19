@@ -7,9 +7,12 @@ Necesitas Docker con Compose y, para usarlo desde otras máquinas o desde Claude
 ## 1. Arrancar
 
 ```sh
-git clone https://github.com/srsergi0/whatsapp-mcp.git && cd whatsapp-mcp
-docker compose up -d --build
+mkdir whatsapp-mcp && cd whatsapp-mcp
+curl -fsSLO https://raw.githubusercontent.com/srsergi0/whatsapp-mcp/main/docker-compose.yml
+docker compose up -d
 ```
+
+Descarga la imagen `ghcr.io/srsergi0/whatsapp-mcp` (amd64 y arm64); no hace falta clonar el repositorio ni construir nada.
 
 ## 2. Crear tu usuario
 
@@ -23,7 +26,11 @@ En el panel escribe un nombre (por ejemplo `personal`) y el número con código 
 
 ## 4. Publicar el dominio
 
-Copia `.env.example` a `.env` y pon tu dominio en `WHATSAPP_REMOTE_URL`. Desde entonces el panel se abre solo por ese dominio.
+Crea el archivo `.env` y pon tu dominio en `WHATSAPP_REMOTE_URL`. Desde entonces el panel se abre solo por ese dominio.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/srsergi0/whatsapp-mcp/main/.env.example -o .env
+```
 
 **Con Cloudflare (sin abrir puertos).** Crea un túnel en el panel de Cloudflare, agrega tu dominio como *public hostname* con el servicio `http://whatsapp:3940`, y copia el token en `TUNNEL_TOKEN`:
 
@@ -64,7 +71,9 @@ docker compose exec whatsapp wa revoke <id>       # quitar un acceso (--all para
 docker compose logs -f whatsapp
 ```
 
-Actualizar: `git pull && docker compose up -d --build`. Las sesiones se conservan.
+Actualizar: `docker compose pull && docker compose up -d`. Las sesiones se conservan. `latest` es la rama `main`; para fijar una versión, usa en `docker-compose.yml` una etiqueta `sha-…` de las [publicadas](https://github.com/srsergi0/whatsapp-mcp/pkgs/container/whatsapp-mcp).
+
+Construir desde el código: clona el repositorio y ejecuta `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`.
 
 ## Importante
 
@@ -84,7 +93,7 @@ pkill -TERM -x whatsapp-bridge; sleep 3; pgrep -x whatsapp-bridge   # no debe mo
 Copia sus datos al volumen y arranca:
 
 ```sh
-docker compose build
+docker compose pull
 docker compose run --rm --no-deps -T --user root --cap-add CHOWN --cap-add FOWNER --cap-add DAC_OVERRIDE \
   -v /ruta/whatsapp-bridge/store:/old:ro --entrypoint sh whatsapp \
   -c 'cp -a /old/. /data/ && chown -R bun:bun /data'

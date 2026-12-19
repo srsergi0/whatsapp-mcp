@@ -1,0 +1,6 @@
+# Para construir la imagen desde el código en lugar de descargarla:
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+services:
+  whatsapp:
+    build: .
+    image: whatsapp-mcp:local
