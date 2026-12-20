@@ -70,9 +70,10 @@ Puedes pedir «revisa los documentos que me mandó Ana»: `download_media` inclu
 | --- | --- |
 | Imágenes y stickers | La imagen, reducida a 1568 px como máximo |
 | PDF | El texto por página; las páginas escaneadas, como imagen |
-| Word, Excel, PowerPoint, LibreOffice | El texto |
+| Word, Excel, PowerPoint (también `.doc`, `.xls` y `.ppt`), LibreOffice, RTF | El texto |
+| Videos | Hasta 6 imágenes repartidas por el video, con su minuto |
 | Texto, CSV, JSON, XML… | El texto |
-| Audio, video, `.doc`, `.xls`, `.rtf` y otros | Solo el enlace. Este servidor no transcribe audios |
+| Audios y otros archivos | Solo el enlace. Este servidor no transcribe audios ni el sonido de los videos |
 
 - Cada respuesta lleva hasta 30 000 caracteres y 6 imágenes. Si queda más, indica con qué `page` seguir.
 - Cada archivo se lee en un proceso aparte, sin las claves del servidor y con un máximo de 30 segundos.

@@ -2,13 +2,14 @@
 // It runs as its own process (see media-content.ts): attachments come from strangers, so a file that hangs
 // or breaks a parser only takes this process down.
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { extname, join } from 'node:path';
+import { join } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
 import { PART_CHARS, type MediaContent, type MediaImage } from './media-content';
 
 const MAX_SIDE = 1568; // what Claude uses of an image; more only costs time
+const MAX_FILE = 40 * 1024 * 1024; // videos are not loaded whole
 const MAX_XML = 30 * 1024 * 1024;
 const MAX_PDF_PAGES_PER_CALL = 100;
 const SCANNED_PAGE_CHARS = 100;
@@ -28,10 +29,18 @@ export function sniff(data: Uint8Array): string {
   if (head.startsWith('BM')) return 'image/bmp';
   if (head.startsWith('II*\0') || head.startsWith('MM\0*')) return 'image/tiff';
   if (/^ftyp(avif|avis|heic|heix|mif1)/.test(head.slice(4))) return 'image/avif';
+  if (/^ftypM4[AB] /.test(head.slice(4))) return 'audio/mp4';
+  if (head.slice(4, 8) === 'ftyp') return 'video/mov';
+  if (head.startsWith('\x1aE\xdf\xa3')) return 'video/matroska';
+  if (head.startsWith('RIFF') && head.slice(8, 12) === 'AVI ') return 'video/avi';
+  if (head.startsWith('\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1')) return 'application/ole';
+  if (head.startsWith('{\\rtf')) return 'application/rtf';
   if (Buffer.from(data.subarray(0, 1024)).includes('%PDF-')) return 'application/pdf';
   if (head.startsWith('PK\x03\x04')) return 'application/zip';
   return '';
 }
+
+const scaleTo = (side: number) => `scale=w='min(${side},iw)':h='min(${side},ih)':force_original_aspect_ratio=decrease`;
 
 /** Scales an image down and compresses it. Without ffmpeg, the original when a client can show it. */
 function shrink(data: Uint8Array, dir: string): MediaImage | undefined {
@@ -40,7 +49,7 @@ function shrink(data: Uint8Array, dir: string): MediaImage | undefined {
   writeFileSync(input, data);
   const run = spawnSync('ffmpeg', [
     '-v', 'error', '-nostdin', '-y', '-timelimit', '15', '-protocol_whitelist', 'file', '-max_pixels', '60000000', '-i', input, '-frames:v', '1',
-    '-vf', `scale=w='min(${MAX_SIDE},iw)':h='min(${MAX_SIDE},ih)':force_original_aspect_ratio=decrease`,
+    '-vf', scaleTo(MAX_SIDE),
     '-c:v', 'libwebp', '-quality', '85', output,
   ], { timeout: 15_000, killSignal: 'SIGKILL', stdio: 'ignore', windowsHide: true });
   try {
@@ -49,6 +58,33 @@ function shrink(data: Uint8Array, dir: string): MediaImage | undefined {
     rmSync(output, { force: true });
   }
   return IMAGE_TYPES.includes(type) ? { mimeType: type, data: Buffer.from(data).toString('base64') } : undefined;
+}
+
+/** A few pictures spread over the video. The format is fixed: a file cannot pass as a playlist. */
+function readVideo(path: string, format: string, options: Options, dir: string): MediaContent {
+  if (!options.images) return DOES_NOT_FIT;
+  const input = ['-nostdin', '-y', '-timelimit', '15', '-protocol_whitelist', 'file', '-max_pixels', '60000000'];
+  const run = (args: string[]) => spawnSync('ffmpeg', [...input, ...args], { timeout: 10_000, killSignal: 'SIGKILL', encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+  const [, hours, minutes, rest] = run(['-f', format, '-i', path]).stderr?.match(/Duration: (\d+):(\d+):([\d.]+)/) ?? [];
+  const seconds = hours ? Number(hours) * 3600 + Number(minutes) * 60 + Number(rest) : 0;
+  const count = Math.min(options.images, Math.max(1, Math.ceil(seconds / 3)));
+  const images: MediaImage[] = [];
+  const times: string[] = [];
+  let bytes = 0;
+  for (let i = 0; i < count; i++) {
+    const time = seconds * (i + 0.5) / count;
+    const output = join(dir, `${i}.webp`);
+    run(['-v', 'error', '-ss', time.toFixed(2), '-f', format, '-i', path, '-frames:v', '1', '-vf', scaleTo(1024), '-c:v', 'libwebp', '-quality', '75', output]);
+    try {
+      const data = readFileSync(output).toString('base64');
+      if (bytes + data.length > options.bytes) break;
+      bytes += data.length;
+      images.push({ mimeType: 'image/webp', data });
+      times.push(`${Math.floor(time / 60)}:${String(Math.floor(time % 60)).padStart(2, '0')}`);
+    } catch { /* no picture at that moment */ }
+  }
+  if (!images.length) return { note: 'No se pudieron sacar imágenes del video.' };
+  return { text: `Video de ${Math.round(seconds)} s. Imágenes en: ${times.join(', ')}.`, images, note: 'El sonido del video no se transcribe.' };
 }
 
 function png(width: number, height: number, rgba: Uint8Array): Uint8Array {
@@ -166,6 +202,9 @@ async function officeFile(data: Uint8Array): Promise<{ text: string; pictures: U
   return undefined;
 }
 
+/** .xlsb: a zip like .xlsx, with binary sheets. */
+const isBinaryWorkbook = (data: Uint8Array) => Buffer.from(data).includes('xl/workbook.bin');
+
 function textFile(data: Uint8Array): string | undefined {
   if (data[0] === 0xff && data[1] === 0xfe) return new TextDecoder('utf-16le').decode(data);
   if (data.subarray(0, 65_536).some(byte => byte < 9 || (byte > 13 && byte < 32 && byte !== 27))) return undefined;
@@ -225,8 +264,15 @@ async function readPdf(data: Uint8Array, options: Options, dir: string): Promise
 }
 
 async function readFile(path: string, options: Options, dir: string): Promise<MediaContent> {
+  const head = new Uint8Array(1024);
+  const file = openSync(path, 'r');
+  readSync(file, head, 0, head.length, 0);
+  closeSync(file);
+  const type = sniff(head);
+  if (type.startsWith('video/')) return readVideo(path, type.slice(6), options, dir);
+  if (type.startsWith('audio/')) return { note: 'Es un audio: este servidor no lo transcribe.' };
+  if (statSync(path).size > MAX_FILE) return { note: 'Es demasiado grande para leerlo aquí; descárgalo del enlace.' };
   const data = new Uint8Array(readFileSync(path));
-  const type = sniff(data);
   if (type.startsWith('image/')) {
     if (!options.images) return DOES_NOT_FIT;
     const image = shrink(data, dir);
@@ -234,9 +280,17 @@ async function readFile(path: string, options: Options, dir: string): Promise<Me
     return image.data.length > options.bytes ? DOES_NOT_FIT : { images: [image] };
   }
   if (type === 'application/pdf') return readPdf(data, options, dir);
-  const extension = extname(path).toLowerCase();
   const office = type === 'application/zip' ? await officeFile(data) : undefined;
-  const text = office?.text ?? (type || extension === '.rtf' ? undefined : textFile(data));
+  let text = office?.text;
+  if (text === undefined) {
+    if (!type) text = textFile(data);
+    else if (type !== 'application/rtf' && type !== 'application/ole' && type !== 'application/zip') text = undefined;
+    else {
+      const { oldOffice, rtf, sheets } = await import('./legacy-office');
+      const decoded = type === 'application/rtf' ? rtf(data) : type === 'application/ole' ? oldOffice(data) : isBinaryWorkbook(data) ? sheets(data) : undefined;
+      text = decoded === undefined ? undefined : tidy(decoded);
+    }
+  }
   if (text === undefined) return { note: 'No se puede leer el contenido de este tipo de archivo.' };
   const total = Math.max(1, Math.ceil(text.length / PART_CHARS));
   if (options.page > total) return { note: `El documento tiene ${total} partes.` };
