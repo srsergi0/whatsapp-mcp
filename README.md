@@ -70,6 +70,8 @@ Opciones por sesión (en el mismo `webhook.json`; por defecto todas apagadas, qu
 - `ignore_groups`: no entrega mensajes de grupos…
 - `allow_groups`: …salvo los de estos JIDs de grupo (`…@g.us`). La lista se reemplaza entera; `[]` la vacía.
 
+Los canales, los estados y las listas de difusión nunca se entregan al webhook.
+
 Las respuestas y los logs solo muestran la URL enmascarada (esquema, host y el id `wh_…` si lo hay; p. ej. `https://hooks.example.com/…/wh_ab12/…`), nunca la ruta completa ni la clave. El servicio aplica los cambios en el siguiente ciclo (≈2 s), sin reiniciar. Orden de prioridad por sesión: su `webhook.json` → `WEBHOOK_URL_<SESION>` en `.env.local` (**obsoleto**, solo compatibilidad; muévelo con `set_webhook`) → `WEBHOOK_URL` como respaldo global; si no hay ninguno, esa sesión no envía.
 
 Solo un proceso envía a la vez (lock `webhook.lock` en el store) y el progreso de cada sesión se guarda en `webhook-state.json`, así que un reinicio o un cambio de URL no pierde ni duplica mensajes (los de más de 10 minutos se descartan). Un solo temporizador atiende todas las sesiones y las que no tienen mensajes nuevos no se abren. Si un endpoint falla (error de red, 5xx o 429) se reintenta solo ese endpoint; los demás siguen entregando sin esperar. Un 4xx descarta ese mensaje.

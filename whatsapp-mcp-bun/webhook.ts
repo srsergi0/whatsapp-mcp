@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { storeDir } from './bridge';
 import { readContacts } from './contacts';
 import { readSessionsRegistry } from './sessions';
-import { DEFAULT_WEBHOOK_OPTIONS, groupAllowed, maskWebhookUrl, readWebhookOptions, type WebhookOptions, webhookRouteFor } from './session-webhook';
+import { DEFAULT_WEBHOOK_OPTIONS, chatAllowed, maskWebhookUrl, readWebhookOptions, type WebhookOptions, webhookRouteFor } from './session-webhook';
 
 export { webhookEnvKey, webhookRouteFor } from './session-webhook';
 
@@ -197,7 +197,7 @@ export function writeWebhookState(path: string, state: WebhookState) {
 const SENT_KEEP = 2_000;
 
 // Delivers incoming rows past each dir's mark, in order, each session to its own target URL (see webhookRouteFor).
-// The mark advances only past rows that were delivered (or skipped as stale/duplicate/filtered group), so a failed POST is
+// The mark advances only past rows that were delivered (or skipped as stale/duplicate/filtered chat), so a failed POST is
 // retried next tick and a restart neither loses nor resends messages. Each target runs on its own: a failing
 // endpoint stops only its sessions, the others keep going. `route` returns undefined to skip a session
 // (no URL, or its target is backing off). `sent` dedups edits (INSERT OR REPLACE gives them a new rowid).
@@ -232,7 +232,7 @@ export async function deliverPending(
       const contacts = readContacts(dir);
       for (const row of rows) {
         const key = `${dir}\0${row.chat_jid}\0${row.id}`;
-        if (!sent.has(key) && now - new Date(row.timestamp).getTime() <= MAX_AGE_MS && groupAllowed(options, row.chat_jid)) {
+        if (!sent.has(key) && now - new Date(row.timestamp).getTime() <= MAX_AGE_MS && chatAllowed(options, row.chat_jid)) {
           const payload = buildWebhookPayload(row, undefined, session);
           payload.sender_name = contacts.name(payload.sender) ?? '';
           if (!await post(target, payload)) return false;

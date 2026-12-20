@@ -133,8 +133,10 @@ export function clearSessionWebhook(dir: string): boolean {
   return true;
 }
 
-// Whether a message passes the session's group filter.
-export function groupAllowed(options: WebhookOptions, chatJid: string): boolean {
+// Whether a chat reaches the webhook: direct chats, and groups by the session's filter. Never channels,
+// statuses or broadcast lists.
+export function chatAllowed(options: WebhookOptions, chatJid: string): boolean {
+  if (/@(newsletter|broadcast)$/i.test(chatJid)) return false;
   if (!options.ignore_groups || !chatJid.endsWith('@g.us')) return true;
   return options.allow_groups.includes(chatJid.toLowerCase());
 }
