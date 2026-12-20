@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { acquireLock, releaseLock, buildOrcaBody, buildWebhookPayload, chatFilter, collectSince, deliverPending, isServiceMode, loadLocalEnv, notifyAllowed, readMarks, readWebhookState, sessionFilter, webhookEnvKey, webhookRouteFor, writeWebhookState } from './webhook';
-import { clearSessionWebhook, DEFAULT_WEBHOOK_OPTIONS, describeWebhook, groupAllowed, maskWebhookUrl, readSessionWebhook, readWebhookOptions, validateWebhookUrl, writeSessionWebhook, writeWebhookOptions } from './session-webhook';
+import { clearSessionWebhook, DEFAULT_WEBHOOK_OPTIONS, describeWebhook, chatAllowed, maskWebhookUrl, readSessionWebhook, readWebhookOptions, validateWebhookUrl, writeSessionWebhook, writeWebhookOptions } from './session-webhook';
 
 test('buildWebhookPayload maps a messages.db row to the webhook JSON', () => {
   const row = {
@@ -294,12 +294,44 @@ test('webhook options: stored with the session, kept across URL changes, validat
   }
 });
 
-test('groupAllowed: ignore_groups drops groups except allow_groups; direct chats always pass', () => {
+test('chatAllowed: ignore_groups drops groups except allow_groups; direct chats always pass', () => {
   const opts = { include_from_me: false, ignore_groups: true, allow_groups: ['120363432459273334@g.us'] };
-  expect(groupAllowed(DEFAULT_WEBHOOK_OPTIONS, '1@g.us')).toBe(true);
-  expect(groupAllowed(opts, '1@g.us')).toBe(false);
-  expect(groupAllowed(opts, '120363432459273334@g.us')).toBe(true);
-  expect(groupAllowed(opts, '51999@s.whatsapp.net')).toBe(true);
+  expect(chatAllowed(DEFAULT_WEBHOOK_OPTIONS, '1@g.us')).toBe(true);
+  expect(chatAllowed(opts, '1@g.us')).toBe(false);
+  expect(chatAllowed(opts, '120363432459273334@g.us')).toBe(true);
+  expect(chatAllowed(opts, '51999@s.whatsapp.net')).toBe(true);
+  expect(chatAllowed(opts, '99999@lid')).toBe(true);
+});
+
+test('deliverPending: channels, statuses and broadcast lists never reach the webhook of any session', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'webhook-noise-'));
+  const dirs = ['default', 'empresa'].map(name => [name, join(base, name)] as [string, string]);
+  const dbs = dirs.map(([, dir]) => {
+    mkdirSync(dir);
+    const db = new Database(join(dir, 'messages.db'));
+    db.run('CREATE TABLE messages (id TEXT, chat_jid TEXT, sender TEXT, content TEXT, timestamp TEXT, media_type TEXT, is_from_me INTEGER)');
+    db.run('CREATE TABLE chats (jid TEXT, name TEXT)');
+    return db;
+  });
+  const add = (id: string, chat: string, fromMe = 0) => {
+    for (const db of dbs) db.run('INSERT INTO messages VALUES (?, ?, ?, ?, ?, NULL, ?)', [id, chat, '51', id, new Date().toISOString(), fromMe]);
+  };
+  const posted: string[] = [];
+  const state = readWebhookState(join(base, 'state.json'));
+  const run = () => deliverPending(dirs, state, session => session, async (target, p) => { posted.push(`${target}:${p.message_id}`); return true; },
+    Date.now(), () => ({ include_from_me: true, ignore_groups: true, allow_groups: ['7@g.us'] }));
+  try {
+    add('seed', '51@s.whatsapp.net'); await run();
+    add('canal', '1@newsletter'); add('estado', 'status@broadcast'); add('mi-estado', 'status@broadcast', 1); add('difusion', '2@broadcast');
+    add('directo', '51@s.whatsapp.net'); add('lid', '9@lid'); add('grupo', '7@g.us'); add('otro-grupo', '8@g.us');
+    add('canal2', '1@newsletter');
+    await run(); await run();
+    expect(posted.sort()).toEqual(['default', 'empresa'].flatMap(s => ['directo', 'grupo', 'lid'].map(id => `${s}:${id}`)));
+    for (const [, dir] of dirs) expect(state.marks[dir]).toBe(10); // skipped ones are not looked at again
+  } finally {
+    for (const db of dbs) db.close();
+    rmSync(base, { recursive: true, force: true });
+  }
 });
 
 test('deliverPending: include_from_me sends the owner\'s messages (is_from_me) but never the bridge\'s; group filter', async () => {
