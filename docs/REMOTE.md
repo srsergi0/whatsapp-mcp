@@ -73,7 +73,8 @@ Puedes pedir «revisa los documentos que me mandó Ana»: `download_media` inclu
 | Word, Excel, PowerPoint (también `.doc`, `.xls` y `.ppt`), LibreOffice, RTF | El texto |
 | Videos | Hasta 6 imágenes repartidas por el video, con su minuto |
 | Texto, CSV, JSON, XML… | El texto |
-| Audios y otros archivos | Solo el enlace. Este servidor no transcribe audios ni el sonido de los videos |
+| Audios | Solo el enlace; las notas de voz (`.ogg`) se convierten a MP3. No se transcriben |
+| Otros archivos | Solo el enlace |
 
 - Cada respuesta lleva hasta 30 000 caracteres y 6 imágenes. Si queda más, indica con qué `page` seguir.
 - Cada archivo se lee en un proceso aparte, sin las claves del servidor y con un máximo de 30 segundos.

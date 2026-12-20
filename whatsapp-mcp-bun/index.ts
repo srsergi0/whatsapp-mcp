@@ -11,7 +11,7 @@ import { createHookTools } from './hooks';
 import { findActions, type Action } from './action-help';
 import { actionOutput } from './action-output';
 import { startHttpServer } from './http';
-import { mediaBlocks } from './media-content';
+import { friendlyAudio, mediaBlocks } from './media-content';
 import { REMOTE_TOOLS, type RemoteAccess } from './remote-access';
 import { startRemoteServer } from './remote';
 import { canonicalSessionName, clearSessionsRegistryCache, resolveSessionStoreDir } from './sessions';
@@ -38,9 +38,10 @@ function createMcpServer(access?: RemoteAccess) {
       try {
         if (access) {
           const allowed = access.prepare(name, input);
-          const output = await run(allowed);
+          const isDownload = name === 'message_action' && allowed.action === 'download_media';
+          const output = isDownload ? await friendlyAudio(await run(allowed)) : await run(allowed);
           const result = text(access.finish(name, allowed, output));
-          if (name !== 'message_action' || allowed.action !== 'download_media') return result;
+          if (!isDownload) return result;
           return { content: [...result.content, ...await mediaBlocks(output, allowed.params.page)] };
         }
         if (input?.session) input = { ...input, session: canonicalSessionName(input.session) };
