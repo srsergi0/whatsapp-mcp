@@ -1,6 +1,6 @@
 // Content of downloaded attachments for remote clients: they have no access to the files of this server, and
 // most of them cannot open the download link by themselves either.
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, extname, join } from 'node:path';
 
@@ -12,10 +12,9 @@ type Block = { type: 'text'; text: string } | ({ type: 'image' } & MediaImage);
 export const PART_CHARS = 30_000;
 const MAX_IMAGES = 6;
 const MAX_IMAGE_BASE64 = 900_000;
-const MAX_FILE = 40 * 1024 * 1024;
 const TIMEOUT_MS = 30_000;
 
-const PLAYABLE = /\.(ogg|oga|opus|mp3|m4a|aac|wav|flac|amr|wma)$|\.(mp4|mov|avi|mkv|webm|3gp)$/i;
+const AUDIO = /\.(ogg|oga|opus|mp3|m4a|aac|wav|flac|amr|wma)$/i;
 
 let queue: Promise<unknown> = Promise.resolve();
 
@@ -56,9 +55,7 @@ export async function mediaBlocks(output: unknown, page = 1): Promise<Block[]> {
   for (const { path, file } of files) {
     const name = (file || basename(path)).replace(/\s+/g, ' ');
     let content: MediaContent;
-    const playable = path.match(PLAYABLE);
-    if (playable) content = { note: `${playable[1] ? 'Audio' : 'Video'}: este servidor no lo transcribe; para escucharlo o procesarlo, descárgalo del enlace.` };
-    else if (statSync(path).size > MAX_FILE) content = { note: 'Es demasiado grande para leerlo aquí; descárgalo del enlace.' };
+    if (AUDIO.test(path)) content = { note: 'Audio: este servidor no lo transcribe; para escucharlo o procesarlo, descárgalo del enlace.' };
     else if (left.chars < 1000) content = { note: 'No entra en esta respuesta: pídelo solo, con su message_id.' };
     else content = await readMedia(path, Math.max(1, page), left);
 
