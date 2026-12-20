@@ -1,10 +1,10 @@
 import { afterAll, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { strToU8, zipSync } from 'fflate';
 import { CFB, utils, write } from '@e965/xlsx';
-import { mediaBlocks } from './media-content';
+import { friendlyAudio, mediaBlocks } from './media-content';
 import { pdf, PIXEL } from './remote-testkit';
 
 const dir = mkdtempSync(join(tmpdir(), 'wa-content-'));
@@ -142,6 +142,18 @@ describe('content of attachments', () => {
     expect(result.match(/<image\/webp>/g)).toHaveLength(3);
   });
 
+  test.skipIf(!Bun.which('ffmpeg'))('voice notes come as MP3; what cannot be converted stays as it was', async () => {
+    const path = join(dir, 'AB_nota.ogg');
+    Bun.spawnSync(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=1', '-c:a', 'libopus', path]);
+    const mp3 = join(dir, 'AB_nota.mp3');
+    expect(await friendlyAudio({ file: 'nota.ogg', path })).toEqual({ file: 'nota.mp3', path: mp3 });
+    expect(['ID3', '\xff\xfb'].some(head => readFileSync(mp3, 'latin1').startsWith(head))).toBe(true);
+    const broken = file('rota.ogg', '#EXTM3U\n/etc/passwd');
+    const pdfFile = { file: 'a.pdf', path: join(dir, 'a.pdf') };
+    expect(await friendlyAudio({ downloaded: [{ id: '#1', file: 'nota.ogg', path }, broken, pdfFile] }))
+      .toEqual({ downloaded: [{ id: '#1', file: 'nota.mp3', path: mp3 }, broken, pdfFile] });
+  });
+
   test('several files share one answer; what does not fit is announced, not cut', async () => {
     const downloaded = [file('a.txt', 'a'.repeat(20_000)), file('b.txt', 'b'.repeat(20_000)), file('c.txt', 'breve')];
     const result = textOf(await mediaBlocks({ downloaded }));
@@ -152,7 +164,7 @@ describe('content of attachments', () => {
   });
 
   test('audio, old formats and broken or hostile files explain themselves', async () => {
-    expect(await read('nota.ogg', 'OggS')).toContain('no lo transcribe');
+    expect(await read('nota.ogg', 'OggS')).toContain('descárgalo del enlace');
     expect(await read('viejo.doc', Buffer.from('d0cf11e0a1b11ae10000', 'hex'))).toContain('dañado');
     expect(await read('programa.exe', Buffer.from('4d5a90000300', 'hex'))).toContain('No se puede leer');
     expect(await read('falso.mp4', '#EXTM3U\n/etc/passwd')).not.toContain('<image');

@@ -9,20 +9,20 @@ COPY whatsapp-bridge/ ./
 RUN CGO_ENABLED=1 go build -mod=readonly -trimpath -ldflags="-s -w" -o /whatsapp-bridge .
 
 # ffmpeg lee cualquier formato habitual, pero solo escribe lo que el puente necesita: notas de voz (Opus),
-# stickers (WebP) y GIF (H.264). Sin red ni listas de reproducción, un archivo no puede apuntar a otro sitio.
+# stickers (WebP), GIF (H.264) y MP3 para descargar notas de voz. Sin red ni listas de reproducción, un archivo no puede apuntar a otro sitio.
 FROM alpine:3.24 AS ffmpeg
 ARG FFMPEG_VERSION=8.1.4
 ARG FFMPEG_SHA256=8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac
-RUN apk add --no-cache build-base nasm pkgconf opus-dev x264-dev libwebp-dev dav1d-dev zlib-dev
+RUN apk add --no-cache build-base nasm pkgconf lame-dev opus-dev x264-dev libwebp-dev dav1d-dev zlib-dev
 WORKDIR /src
 RUN wget -q "https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz" -O ffmpeg.tar.xz \
  && echo "$FFMPEG_SHA256  ffmpeg.tar.xz" | sha256sum -c - \
  && tar xJf ffmpeg.tar.xz --strip-components=1 \
  && ./configure --prefix=/usr --disable-autodetect --disable-debug --disable-doc --disable-network \
       --disable-ffplay --disable-ffprobe --disable-avdevice \
-      --enable-gpl --enable-zlib --enable-libopus --enable-libx264 --enable-libwebp --enable-libdav1d \
-      --disable-encoders --enable-encoder=libopus,libx264,libwebp,libwebp_anim \
-      --disable-muxers --enable-muxer=ogg,mp4,webp \
+      --enable-gpl --enable-zlib --enable-libopus --enable-libmp3lame --enable-libx264 --enable-libwebp --enable-libdav1d \
+      --disable-encoders --enable-encoder=libopus,libmp3lame,libx264,libwebp,libwebp_anim \
+      --disable-muxers --enable-muxer=ogg,mp3,mp4,webp \
       --disable-demuxer=hls,concat --disable-bsfs --enable-bsf=aac_adtstoasc,av1_frame_split,h264_mp4toannexb,hevc_mp4toannexb,vp9_superframe_split,null \
       --disable-protocols --enable-protocol=file \
       --disable-filters --enable-filter=scale,fps,format,pad,null,trim,setpts,transpose,hflip,vflip,rotate,aresample,aformat,anull,atrim,asetpts \
@@ -40,7 +40,7 @@ RUN for program in index admin remote-grants read-media; do bun build --target=b
 
 FROM oven/bun:1.4.5-alpine
 # procps-ng: el pgrep de Alpine no reconoce el puente y no se cerraría limpio al detener el contenedor.
-RUN apk add --no-cache ca-certificates dav1d libwebp libwebpmux opus procps-ng tzdata x264-libs zlib
+RUN apk add --no-cache ca-certificates dav1d lame-libs libwebp libwebpmux opus procps-ng tzdata x264-libs zlib
 WORKDIR /app/whatsapp-mcp-bun
 COPY --from=ffmpeg /src/ffmpeg /usr/local/bin/ffmpeg
 COPY --from=server /out/ ./

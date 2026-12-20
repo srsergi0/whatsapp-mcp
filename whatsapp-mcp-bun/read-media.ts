@@ -84,7 +84,7 @@ function readVideo(path: string, format: string, options: Options, dir: string):
     } catch { /* no picture at that moment */ }
   }
   if (!images.length) return { note: 'No se pudieron sacar imágenes del video.' };
-  return { text: `Video de ${Math.round(seconds)} s. Imágenes en: ${times.join(', ')}.`, images, note: 'El sonido del video no se transcribe.' };
+  return { text: `Video de ${Math.round(seconds)} s. Imágenes en: ${times.join(', ')}.`, images };
 }
 
 function png(width: number, height: number, rgba: Uint8Array): Uint8Array {
@@ -270,7 +270,7 @@ async function readFile(path: string, options: Options, dir: string): Promise<Me
   closeSync(file);
   const type = sniff(head);
   if (type.startsWith('video/')) return readVideo(path, type.slice(6), options, dir);
-  if (type.startsWith('audio/')) return { note: 'Es un audio: este servidor no lo transcribe.' };
+  if (type.startsWith('audio/')) return { note: 'Audio: descárgalo del enlace.' };
   if (statSync(path).size > MAX_FILE) return { note: 'Es demasiado grande para leerlo aquí; descárgalo del enlace.' };
   const data = new Uint8Array(readFileSync(path));
   if (type.startsWith('image/')) {
