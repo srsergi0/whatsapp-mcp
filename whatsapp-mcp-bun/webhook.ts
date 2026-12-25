@@ -89,21 +89,93 @@ export function releaseLock(path: string, pid = process.pid) {
   try { if (readFileSync(path, 'utf8') === String(pid)) unlinkSync(path); } catch {}
 }
 
-// Returns false on failure, e.g. Orca refuses a send from the very chat it targets.
-async function sendToOrca(bot: string, chatId: string | undefined, items: Payload[]): Promise<boolean> {
+// One handoff per chat (session + chat_jid), so the bot never gets two clients' messages mixed in one body.
+export function groupByChat(items: Payload[]): Payload[][] {
+  const groups = new Map<string, Payload[]>();
+  for (const p of items) {
+    const key = `${p.session}\0${p.chat_jid}`;
+    groups.set(key, [...(groups.get(key) ?? []), p]);
+  }
+  return [...groups.values()];
+}
+
+export function orcaSubject(items: Payload[]): string {
+  const first = items[0];
+  const label = first.chat_name || (first.is_group ? first.chat_jid : first.sender_name || first.sender.split('@')[0]);
+  return `WhatsApp: ${items.length} mensaje${items.length === 1 ? '' : 's'} de ${label}`;
+}
+
+// Identifies a message already handed to Orca, so a failed later chat does not resend the earlier ones.
+export const orcaSentKey = (p: Payload) => `${p.session}\0${p.chat_jid}\0${p.message_id}`;
+const ORCA_SENT_KEEP = 2_000;
+
+export function readOrcaSent(path: string): string[] {
+  try {
+    const raw = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+    return Array.isArray(raw) ? raw.filter((k): k is string => typeof k === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+// Maps each WhatsApp chat (session|chat_jid) to the Orca chat of the bot that holds it, so a client keeps one chat.
+export const orcaChatKey = (p: Payload) => `${p.session}|${p.chat_jid}`;
+
+export function readOrcaChats(path: string): Record<string, string> {
+  try {
+    const raw = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    return Object.fromEntries(Object.entries(raw).filter((e): e is [string, string] => typeof e[1] === 'string'));
+  } catch {
+    return {};
+  }
+}
+
+type OrcaChat = { id: string; title: string };
+
+// The Orca chat a `--chat new` send created: the only chat that appeared since `before` (titled like the subject
+// when several did). Undefined when it cannot be told apart, so the mapping is left unset rather than guessed.
+export function newOrcaChatId(before: string[], after: OrcaChat[], subject: string): string | undefined {
+  const seen = new Set(before);
+  const fresh = after.filter(c => !seen.has(c.id));
+  if (fresh.length === 1) return fresh[0].id;
+  const titled = fresh.filter(c => c.title === subject);
+  return titled.length === 1 ? titled[0].id : undefined;
+}
+
+async function runOrca(args: string[], stdin?: string): Promise<{ code: number; out: string; err: string } | undefined> {
   const orca = Bun.which('orca');
-  if (!orca) { console.error('Orca notify skipped: orca not found on PATH'); return false; }
-  const proc = Bun.spawn([orca, 'orchestration', 'send', '--to', `bot:${bot}`, ...(chatId ? ['--chat', chatId] : []),
-    '--type', 'handoff', '--subject', `WhatsApp: ${items.length} mensajes nuevos`, '--body-file', '-'], {
-    stdin: new TextEncoder().encode(buildOrcaBody(items)),
+  if (!orca) { console.error('Orca notify skipped: orca not found on PATH'); return undefined; }
+  const proc = Bun.spawn([orca, ...args], {
+    stdin: stdin === undefined ? 'ignore' : new TextEncoder().encode(stdin),
     stdout: 'pipe', // never inherit: our stdout is the MCP stdio channel
     stderr: 'pipe',
   });
   const timer = setTimeout(() => proc.kill(), 30_000);
-  const [code, err] = await Promise.all([proc.exited, new Response(proc.stderr).text(), new Response(proc.stdout).text()]);
+  const [code, out, err] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
   clearTimeout(timer);
-  if (code !== 0) console.error(`Orca notify failed (exit ${code}): ${err.trim().slice(0, 300)}`);
-  return code === 0;
+  return { code, out, err };
+}
+
+export async function listOrcaChats(bot: string): Promise<OrcaChat[] | undefined> {
+  const run = await runOrca(['bot', 'chats', '--bot', bot, '--json']);
+  if (!run || run.code !== 0) return undefined;
+  try {
+    const raw = JSON.parse(run.out) as { result?: { chats?: { id?: unknown; title?: unknown }[] } };
+    return (raw.result?.chats ?? []).filter((c): c is { id: string; title?: unknown } => typeof c.id === 'string')
+      .map(c => ({ id: c.id, title: typeof c.title === 'string' ? c.title : '' }));
+  } catch {
+    return undefined;
+  }
+}
+
+// Returns false on failure, e.g. Orca refuses a send from the very chat it targets. `chat` is an Orca chat id or 'new'.
+async function sendToOrca(bot: string, chat: string | undefined, items: Payload[], subject = orcaSubject(items)): Promise<boolean> {
+  const run = await runOrca(['orchestration', 'send', '--to', `bot:${bot}`, ...(chat ? ['--chat', chat] : []),
+    '--type', 'handoff', '--subject', subject, '--body-file', '-'], buildOrcaBody(items));
+  if (!run) return false;
+  if (run.code !== 0) console.error(`Orca notify failed (exit ${run.code}): ${run.err.trim().slice(0, 300)}`);
+  return run.code === 0;
 }
 
 function sessionDirs(): [string, string][] {
@@ -356,7 +428,10 @@ export function startWebhook({ service = isServiceMode() } = {}) {
 function startOrcaNotify(bot: string) {
   const lockPath = join(storeDir, 'orca-notify.lock');
   const marksPath = join(storeDir, 'orca-notify-state.json');
+  const sentPath = join(storeDir, 'orca-notify-sent.json');
+  const chatsPath = join(storeDir, 'orca-notify-chats.json');
   const intervalSec = Number(process.env.ORCA_NOTIFY_INTERVAL_SEC) || 60;
+  // ORCA_NOTIFY_CHAT_ID: one fixed Orca chat for everyone (legacy). Unset: one Orca chat per WhatsApp chat.
   const chatId = process.env.ORCA_NOTIFY_CHAT_ID || undefined;
   // Orca refuses a send into the chat it comes from, so an MCP running inside the target chat never notifies.
   if (chatId && chatId.toLowerCase() === (process.env.ORCA_AGENT_SESSION_ID ?? '').toLowerCase()) {
@@ -373,8 +448,36 @@ function startOrcaNotify(bot: string) {
     flushing = true;
     (async () => {
       const marks = readMarks(marksPath);
-      const items = collectSince(sessionDirs(), marks, keep);
-      if (items.length && !await sendToOrca(bot, chatId, items)) return false;
+      const sent = new Set(readOrcaSent(sentPath));
+      const items = collectSince(sessionDirs(), marks, keep).filter(p => !sent.has(orcaSentKey(p)));
+      // Chats go one by one; each delivered chat is recorded at once, so a failure only resends the chats still pending.
+      const chats = readOrcaChats(chatsPath);
+      for (const group of groupByChat(items)) {
+        const subject = orcaSubject(group);
+        const key = orcaChatKey(group[0]);
+        if (chatId) {
+          if (!await sendToOrca(bot, chatId, group, subject)) return false;
+        } else if (chats[key]) {
+          if (!await sendToOrca(bot, chats[key], group, subject)) {
+            delete chats[key]; // the chat may be gone: next tick opens a new one for this client
+            writeFileSync(chatsPath, JSON.stringify(chats));
+            return false;
+          }
+        } else {
+          // First message of this WhatsApp chat: open a new Orca chat for it and remember its id.
+          const before = await listOrcaChats(bot);
+          if (!await sendToOrca(bot, 'new', group, subject)) return false;
+          const id = before && newOrcaChatId(before.map(c => c.id), await listOrcaChats(bot) ?? [], subject);
+          if (id) {
+            chats[key] = id;
+            writeFileSync(chatsPath, JSON.stringify(chats));
+          } else {
+            console.error(`Orca notify: could not tell which chat was opened for ${subject}; the next message from it may open another`);
+          }
+        }
+        for (const p of group) sent.add(orcaSentKey(p));
+        writeFileSync(sentPath, JSON.stringify([...sent].slice(-ORCA_SENT_KEEP)));
+      }
       writeFileSync(marksPath, JSON.stringify(marks));
       return true;
     })()
