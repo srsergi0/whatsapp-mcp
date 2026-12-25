@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Database } from 'bun:sqlite';
-import { acquireLock, releaseLock, buildOrcaBody, buildWebhookPayload, chatFilter, collectSince, deliverPending, isServiceMode, loadLocalEnv, notifyAllowed, readMarks, readWebhookState, sessionFilter, webhookEnvKey, webhookRouteFor, writeWebhookState } from './webhook';
+import { acquireLock, releaseLock, buildOrcaBody, buildWebhookPayload, chatFilter, collectSince, deliverPending, groupByChat, isServiceMode, loadLocalEnv, newOrcaChatId, notifyAllowed, orcaSubject, readMarks, readOrcaChats, readWebhookState, sessionFilter, webhookEnvKey, webhookRouteFor, writeWebhookState } from './webhook';
 import { clearSessionWebhook, DEFAULT_WEBHOOK_OPTIONS, describeWebhook, chatAllowed, maskWebhookUrl, readSessionWebhook, readWebhookOptions, validateWebhookUrl, writeSessionWebhook, writeWebhookOptions } from './session-webhook';
 
 test('buildWebhookPayload maps a messages.db row to the webhook JSON', () => {
@@ -31,6 +31,44 @@ test('buildOrcaBody renders one compact line per message', () => {
   const [first, second] = body.split('\n');
   expect(first).toBe(`[${hhmm}] Equipo / Ana: hola (120363@g.us, session=empresa)`);
   expect(second).toBe(`[${hhmm}] 518: ${'x'.repeat(500)}… (518@s.whatsapp.net)`);
+});
+
+test('groupByChat keeps each chat (per session) apart, in first-seen order', () => {
+  const ts = '2026-12-04T15:15:30.000Z';
+  const msg = (id: string, chat_jid: string, session = 'empresa', chat_name = '') =>
+    ({ chat_jid, chat_name, sender: '519@s.whatsapp.net', sender_name: 'Ana', timestamp: ts, text: id, is_group: chat_jid.endsWith('@g.us'), message_id: id, session, is_from_me: false });
+  const groups = groupByChat([
+    msg('1', 'ana@s.whatsapp.net', 'empresa', 'Ana'),
+    msg('2', 'luis@s.whatsapp.net', 'empresa', 'Luis'),
+    msg('3', 'ana@s.whatsapp.net', 'empresa', 'Ana'),
+    msg('4', 'ana@s.whatsapp.net', 'default', 'Ana'), // same chat, other session: separate handoff
+  ]);
+  expect(groups.map(g => g.map(p => p.message_id))).toEqual([['1', '3'], ['2'], ['4']]);
+  expect(orcaSubject(groups[0])).toBe('WhatsApp: 2 mensajes de Ana');
+  expect(orcaSubject(groups[1])).toBe('WhatsApp: 1 mensaje de Luis');
+});
+
+test('newOrcaChatId finds the chat a --chat new send opened, and refuses to guess', () => {
+  const before = ['a', 'b'];
+  expect(newOrcaChatId(before, [{ id: 'a', title: 'x' }, { id: 'b', title: 'y' }, { id: 'c', title: 'WhatsApp: 1 mensaje de Ana' }], 'WhatsApp: 1 mensaje de Ana')).toBe('c');
+  // two new chats at once: only the one titled like our subject is ours
+  expect(newOrcaChatId(before, [{ id: 'a', title: '' }, { id: 'c', title: 'otra' }, { id: 'd', title: 'WhatsApp: 1 mensaje de Ana' }], 'WhatsApp: 1 mensaje de Ana')).toBe('d');
+  // ambiguous: nothing matches the title and two chats are new
+  expect(newOrcaChatId(before, [{ id: 'c', title: '' }, { id: 'd', title: '' }], 'WhatsApp: 1 mensaje de Ana')).toBeUndefined();
+  expect(newOrcaChatId(before, [{ id: 'a', title: '' }], 'WhatsApp: 1 mensaje de Ana')).toBeUndefined();
+});
+
+test('readOrcaChats: missing or broken file means no mappings yet', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-chats-'));
+  try {
+    expect(readOrcaChats(join(dir, 'missing.json'))).toEqual({});
+    writeFileSync(join(dir, 'bad.json'), '{not json');
+    expect(readOrcaChats(join(dir, 'bad.json'))).toEqual({});
+    writeFileSync(join(dir, 'ok.json'), JSON.stringify({ 'empresa|519@s.whatsapp.net': 'chat-1', junk: 3 }));
+    expect(readOrcaChats(join(dir, 'ok.json'))).toEqual({ 'empresa|519@s.whatsapp.net': 'chat-1' });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('chatFilter matches JIDs or names, case-insensitive; empty means all', () => {
