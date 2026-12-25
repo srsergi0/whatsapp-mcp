@@ -23,6 +23,7 @@ SOFTWARE.
 ---
 
 Third-party components (their licenses apply):
-- whatsmeow (go.mau.fi/whatsmeow) — Mozilla Public License 2.0
+- hypermeow (github.com/polymorfa/hypermeow), a fork of whatsmeow — Mozilla Public License 2.0
+- meowcaller (github.com/purpshell/meowcaller) — MIT License
 - whatsapp-mcp-server/whatsapp.py and the original server skeleton are derived
   from lharries/whatsapp-mcp — MIT License

@@ -16,12 +16,13 @@ import (
 	"strings"
 	"time"
 
-	"go.mau.fi/whatsmeow"
-	"go.mau.fi/whatsmeow/appstate"
-	waProto "go.mau.fi/whatsmeow/binary/proto"
-	"go.mau.fi/whatsmeow/proto/waE2E"
-	"go.mau.fi/whatsmeow/types"
-	"go.mau.fi/whatsmeow/types/events"
+	"github.com/polymorfa/hypermeow"
+	"github.com/polymorfa/hypermeow/appstate"
+	waProto "github.com/polymorfa/hypermeow/binary/proto"
+	"github.com/polymorfa/hypermeow/proto/waE2E"
+	"github.com/polymorfa/hypermeow/types"
+	"github.com/polymorfa/hypermeow/types/events"
+	"github.com/purpshell/meowcaller"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -2034,11 +2035,95 @@ func registerActionHandler(mux *http.ServeMux, sessions *SessionManager) {
 				fail(err)
 				return
 			}
-			if err := client.RejectCall(ctx, caller, pStr(p, "call_id")); err != nil {
+			if call, cerr := sess.Calls.get(pStr(p, "call_id")); cerr == nil {
+				err = call.Reject()
+			} else {
+				err = client.RejectCall(ctx, caller, pStr(p, "call_id"))
+			}
+			if err != nil {
 				fail(err)
 				return
 			}
 			ok("call rejected", nil)
+
+		case "place_call":
+			id, err := sess.Calls.place(ctx, pStr(p, "recipient"), pBool(p, "voice_ai"), pStr(p, "instructions"))
+			if err != nil {
+				fail(err)
+				return
+			}
+			data := map[string]interface{}{"call_id": id}
+			if pBool(p, "voice_ai") {
+				data["next_step"] = "Follow the call now with wait_call(call_id): the voice AI may need your help while the person is on the line."
+			}
+			ok("calling", data)
+
+		case "wait_call":
+			data, err := sess.Calls.wait(pStr(p, "call_id"), 25*time.Second)
+			if err != nil {
+				fail(err)
+				return
+			}
+			ok("call", data)
+
+		case "answer_question":
+			call, err := sess.Calls.get(pStr(p, "call_id"))
+			if err != nil {
+				fail(err)
+				return
+			}
+			voice := call.voice.Load()
+			if voice == nil {
+				fail(fmt.Errorf("the voice AI is not in this call"))
+				return
+			}
+			if err := voice.answer(pStr(p, "question_id"), pStr(p, "answer")); err != nil {
+				fail(err)
+				return
+			}
+			ok("answer delivered", map[string]interface{}{"next_step": "Call wait_call again."})
+
+		case "set_auto_answer":
+			numbers := pStrList(p, "numbers")
+			if err := setAutoAnswer(sess.Dir, numbers, pInt(p, "after_seconds"), pStr(p, "instructions")); err != nil {
+				fail(err)
+				return
+			}
+			ok("auto answer saved", map[string]interface{}{"enabled": len(numbers) > 0, "numbers": numbers, "after_seconds": pInt(p, "after_seconds")})
+
+		case "list_calls":
+			ok("calls", sess.Calls.list())
+
+		case "answer_call", "hangup_call", "play_call_audio":
+			call, err := sess.Calls.get(pStr(p, "call_id"))
+			if err != nil {
+				fail(err)
+				return
+			}
+			msg := "call answered"
+			switch req.Action {
+			case "answer_call":
+				if call.direction != "incoming" || call.State() != meowcaller.CallPhaseRinging {
+					err = fmt.Errorf("this call is not waiting for an answer")
+				} else if pBool(p, "voice_ai") {
+					err = sess.Calls.answerWithVoice(ctx, call, pStr(p, "instructions"), true)
+				} else {
+					err = call.Answer()
+				}
+			case "hangup_call":
+				msg, err = "call ended", call.Hangup()
+			case "play_call_audio":
+				msg = "audio queued"
+				var pcm []byte
+				if pcm, err = callPCM(pStr(p, "audio_path")); err == nil {
+					err = call.audio.say(pcm)
+				}
+			}
+			if err != nil {
+				fail(err)
+				return
+			}
+			ok(msg, map[string]interface{}{"call_id": call.ID()})
 
 		case "get_order_details":
 			od, err := client.GetOrderDetails(ctx, pStr(p, "order_id"), pStr(p, "token"))

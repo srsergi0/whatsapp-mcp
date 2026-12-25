@@ -86,3 +86,46 @@ chats con el mismo nombre, usa el JID que corresponda.
 - Para encontrar una acción por intención, usa `action: "help"` y
   `params: {"query":"silenciar chat"}`. La respuesta indica qué herramienta
   llamar y los parámetros obligatorios.
+
+## Llamadas de voz
+
+Con `account_action` se controla una llamada de persona a persona:
+
+- `place_call(recipient)` llama y devuelve `call_id`.
+- `list_calls` muestra las llamadas vivas, también las que están entrando, con su
+  `state`: `calling`, `ringing` (nadie ha contestado aún), `connecting` o `active` (ya hay audio).
+- `answer_call(call_id)`, `hangup_call(call_id)` y `reject_call(caller_jid, call_id)`.
+- `play_call_audio(call_id, audio_path)` dice un archivo de audio en la llamada (hasta
+  10 minutos, necesita `ffmpeg`).
+
+Al terminar queda el evento `call_end` en `get_recent_events`.
+
+Para que converse una IA de voz (Gemini Live o la tuya), ver [VOICE.md](VOICE.md).
+
+### Audio en vivo
+
+Un programa en la misma máquina que el puente puede hablar y escuchar en tiempo real por WebSocket:
+
+```
+ws://127.0.0.1:<puerto>/api/call-audio?session=default&call_id=<call_id>
+Authorization: Bearer <token>
+```
+
+El puerto está en `store/api-port` y el token en `store/api-token`.
+
+- **Formato:** PCM de 16 bits con signo, little-endian, 16 kHz, mono, sin cabecera.
+- **Recibes** mensajes binarios con la voz de la otra persona. Mientras calla pueden no
+  llegar mensajes: mide las pausas con el reloj, no contando muestras.
+- **Envías** mensajes binarios con lo que quieres decir. Se reproducen en orden, con
+  hasta 10 minutos en cola y 1 MB por mensaje.
+- El mensaje de texto `clear` descarta lo que aún no ha sonado, para callar al bot cuando lo interrumpen.
+- El WebSocket se cierra cuando termina la llamada. Solo admite una conexión por llamada.
+
+```ts
+const ws = new WebSocket(url, { headers: { Authorization: `Bearer ${token}` } }); // Bun
+ws.binaryType = 'arraybuffer';
+ws.onmessage = e => transcribir(new Int16Array(e.data)); // lo que dice la otra persona
+ws.onopen = () => ws.send(pcm);                          // lo que dice el bot
+```
+
+Este canal no está disponible por la conexión remota (OAuth).

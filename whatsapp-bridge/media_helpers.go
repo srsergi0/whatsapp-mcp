@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"go.mau.fi/whatsmeow"
-	waProto "go.mau.fi/whatsmeow/binary/proto"
-	"go.mau.fi/whatsmeow/types"
+	"github.com/polymorfa/hypermeow"
+	waProto "github.com/polymorfa/hypermeow/binary/proto"
+	"github.com/polymorfa/hypermeow/types"
 )
 
 // isWebP checks whether data has a valid RIFF/WEBP container header.

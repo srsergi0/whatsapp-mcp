@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"go.mau.fi/whatsmeow/store"
+	"github.com/polymorfa/hypermeow/store"
 )
 
 func TestBindLocalListenerAutoFallback(t *testing.T) {

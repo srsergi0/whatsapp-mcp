@@ -9,7 +9,7 @@ COPY whatsapp-bridge/ ./
 RUN CGO_ENABLED=1 go build -mod=readonly -trimpath -ldflags="-s -w" -o /whatsapp-bridge .
 
 # ffmpeg lee cualquier formato habitual, pero solo escribe lo que el puente necesita: notas de voz (Opus),
-# stickers (WebP), GIF (H.264) y MP3 para descargar notas de voz. Sin red ni listas de reproducción, un archivo no puede apuntar a otro sitio.
+# stickers (WebP), GIF (H.264), PCM para las llamadas y MP3 para descargar notas de voz. Sin red ni listas de reproducción, un archivo no puede apuntar a otro sitio.
 FROM alpine:3.24 AS ffmpeg
 ARG FFMPEG_VERSION=8.1.4
 ARG FFMPEG_SHA256=8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac
@@ -21,8 +21,8 @@ RUN wget -q "https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz" -O ffmpe
  && ./configure --prefix=/usr --disable-autodetect --disable-debug --disable-doc --disable-network \
       --disable-ffplay --disable-ffprobe --disable-avdevice \
       --enable-gpl --enable-zlib --enable-libopus --enable-libmp3lame --enable-libx264 --enable-libwebp --enable-libdav1d \
-      --disable-encoders --enable-encoder=libopus,libmp3lame,libx264,libwebp,libwebp_anim \
-      --disable-muxers --enable-muxer=ogg,mp3,mp4,webp \
+      --disable-encoders --enable-encoder=pcm_s16le,libopus,libmp3lame,libx264,libwebp,libwebp_anim \
+      --disable-muxers --enable-muxer=pcm_s16le,ogg,mp3,mp4,webp \
       --disable-demuxer=hls,concat --disable-bsfs --enable-bsf=aac_adtstoasc,av1_frame_split,h264_mp4toannexb,hevc_mp4toannexb,vp9_superframe_split,null \
       --disable-protocols --enable-protocol=file \
       --disable-filters --enable-filter=scale,fps,format,pad,null,trim,setpts,transpose,hflip,vflip,rotate,aresample,aformat,anull,atrim,asetpts \

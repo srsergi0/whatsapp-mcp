@@ -43,7 +43,7 @@ modify groups and delete chats. Recommended posture:
 
 ## Account risk
 
-- This uses an unofficial linked-device client (whatsmeow). WhatsApp may
+- This uses an unofficial linked-device client (hypermeow, a fork of whatsmeow). WhatsApp may
   rate-limit, temporarily restrict, or require re-pairing. Avoid bulk or
   spammy behaviour; mass sending is excluded by design.
 - Use a number you can afford to re-pair. Re-pairing is occasionally

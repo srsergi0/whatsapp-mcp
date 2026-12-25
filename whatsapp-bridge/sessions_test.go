@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	waLog "go.mau.fi/whatsmeow/util/log"
+	waLog "github.com/polymorfa/hypermeow/util/log"
 )
 
 func TestNormalizeSessionName(t *testing.T) {

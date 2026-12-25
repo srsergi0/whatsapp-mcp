@@ -12,11 +12,11 @@ import (
 	"sync"
 	"time"
 
-	"go.mau.fi/whatsmeow"
-	waProto "go.mau.fi/whatsmeow/binary/proto"
-	"go.mau.fi/whatsmeow/store/sqlstore"
-	"go.mau.fi/whatsmeow/types/events"
-	waLog "go.mau.fi/whatsmeow/util/log"
+	"github.com/polymorfa/hypermeow"
+	waProto "github.com/polymorfa/hypermeow/binary/proto"
+	"github.com/polymorfa/hypermeow/store/sqlstore"
+	"github.com/polymorfa/hypermeow/types/events"
+	waLog "github.com/polymorfa/hypermeow/util/log"
 )
 
 const defaultSessionName = "default"
@@ -43,6 +43,7 @@ type WhatsAppSession struct {
 	Store     *MessageStore
 	PairMgr   *pairingManager
 	Hooks     *HookManager
+	Calls     *CallManager
 	Logger    waLog.Logger
 }
 
@@ -50,6 +51,9 @@ type WhatsAppSession struct {
 func (s *WhatsAppSession) Close() {
 	if s == nil {
 		return
+	}
+	if s.Calls != nil {
+		s.Calls.hangupAll()
 	}
 	if s.Client != nil {
 		s.Client.Disconnect()
@@ -200,6 +204,9 @@ func (m *SessionManager) openSession(meta SessionMeta) (*WhatsAppSession, error)
 	}
 
 	dsn := fmt.Sprintf("file:%s?_foreign_keys=on&_journal_mode=WAL&_busy_timeout=5000", filepath.ToSlash(filepath.Join(dir, "whatsapp.db")))
+	if err := adoptWhatsmeowStore(dsn); err != nil {
+		return nil, fmt.Errorf("failed to update session %s whatsapp.db: %w", meta.Name, err)
+	}
 	container, err := sqlstore.New(context.Background(), "sqlite3", dsn, m.dbLog)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open session %s whatsapp.db: %w", meta.Name, err)
@@ -245,6 +252,10 @@ func (m *SessionManager) openSession(meta SessionMeta) (*WhatsAppSession, error)
 		Logger:    sessLogger,
 	}
 	attachSessionEventHandler(sess)
+	sess.Calls = newCallManager(client, dir, sessLogger, func(eventType string, data map[string]interface{}) {
+		data["session"] = sess.Name
+		messageStore.LogEvent(eventType, data)
+	})
 	return sess, nil
 }
 

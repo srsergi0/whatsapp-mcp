@@ -3,7 +3,7 @@
 Codex lanza `whatsapp-mcp-bun/index.ts` con Bun y se comunica con el
 servidor MCP por stdio. Para acciones en WhatsApp, el MCP llama al puente Go
 en `127.0.0.1`. El puente autentica esas solicitudes con un token y utiliza
-whatsmeow para comunicarse con WhatsApp como dispositivo vinculado.
+hypermeow, un fork de whatsmeow, para comunicarse con WhatsApp como dispositivo vinculado.
 
 El puente guarda credenciales en `whatsapp-bridge/store/whatsapp.db`,
 mensajes en `messages.db` y eventos en `events.jsonl`. El MCP consulta el

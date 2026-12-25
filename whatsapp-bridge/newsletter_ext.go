@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 
-	"go.mau.fi/whatsmeow"
-	"go.mau.fi/whatsmeow/types"
+	"github.com/polymorfa/hypermeow"
+	"github.com/polymorfa/hypermeow/types"
 )
 
 // Mex query IDs defined inside upstream whatsmeow (newsletter.go) that are not

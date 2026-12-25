@@ -25,11 +25,11 @@ import (
 
 	"bytes"
 
-	"go.mau.fi/whatsmeow"
-	waProto "go.mau.fi/whatsmeow/binary/proto"
-	"go.mau.fi/whatsmeow/types"
-	"go.mau.fi/whatsmeow/types/events"
-	waLog "go.mau.fi/whatsmeow/util/log"
+	"github.com/polymorfa/hypermeow"
+	waProto "github.com/polymorfa/hypermeow/binary/proto"
+	"github.com/polymorfa/hypermeow/types"
+	"github.com/polymorfa/hypermeow/types/events"
+	waLog "github.com/polymorfa/hypermeow/util/log"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -323,7 +323,20 @@ func unwrapMessage(msg *waProto.Message) *waProto.Message {
 	if msg == nil {
 		return nil
 	}
-	return events.UnwrapMessage(msg)
+	for {
+		msg = (&events.Message{RawMessage: msg}).UnwrapRaw().Message
+		// Containers hypermeow leaves closed.
+		var inner *waProto.Message
+		for _, wrapper := range []*waProto.FutureProofMessage{msg.GetSpoilerMessage(), msg.GetGroupMentionedMessage(), msg.GetAudioStickerMessage()} {
+			if inner == nil {
+				inner = wrapper.GetMessage()
+			}
+		}
+		if inner == nil {
+			return msg
+		}
+		msg = inner
+	}
 }
 
 // Extract text content (caption or human-readable summary for non-text messages) from a message.
@@ -1371,6 +1384,7 @@ func startRESTServer(sessions *SessionManager, storeDir string, port int, token 
 	})
 
 	registerActionHandler(mux, sessions)
+	registerCallAudio(mux, sessions)
 	registerHookHandlers(mux, sessions.Hooks())
 
 	// Bind local loopback listener (auto-selecting a free port when port == 0)

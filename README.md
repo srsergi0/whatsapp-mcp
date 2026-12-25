@@ -1,6 +1,6 @@
 # WhatsApp MCP
 
-Lee y gestiona mensajes, grupos, comunidades y canales de WhatsApp desde **Codex, Claude Code, Antigravity, Cursor, Claude Desktop u OpenCode** usando Bun y whatsmeow.
+Lee y gestiona mensajes, grupos, comunidades y canales de WhatsApp desde **Codex, Claude Code, Antigravity, Cursor, Claude Desktop u OpenCode** usando Bun y hypermeow (fork de whatsmeow).
 Consulta las [herramientas disponibles](docs/FUNCTIONS.md).
 
 - **Sin Go ni compilador C:** binarios precompilados con verificación SHA-256 en [GitHub Releases](https://github.com/srsergi0/whatsapp-mcp/releases) (Windows x64, macOS arm64/amd64, Linux amd64/arm64).
