@@ -37,6 +37,14 @@ const aliases: Record<string, string> = {
   get_privacy_settings: 'privacidad perfil cuenta',
   set_privacy_setting: 'cambiar privacidad perfil cuenta',
   get_recent_events: 'eventos actividad reciente',
+  place_call: 'llamar llamada telefonear iniciar call',
+  list_calls: 'llamadas activas en curso',
+  answer_call: 'contestar atender llamada',
+  wait_call: 'seguir esperar llamada preguntas ia transcripcion',
+  answer_question: 'responder pregunta duda durante llamada ia',
+  set_auto_answer: 'contestar automaticamente llamadas entrantes contestador ia',
+  hangup_call: 'colgar terminar llamada',
+  play_call_audio: 'reproducir inyectar audio voz llamada',
 };
 
 const stopWords = new Set(['a', 'al', 'de', 'el', 'en', 'la', 'las', 'los', 'para', 'un', 'una', 'quiero', 'the', 'to']);

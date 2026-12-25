@@ -7,8 +7,8 @@ import (
 	"sync"
 	"time"
 
-	"go.mau.fi/whatsmeow"
-	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"github.com/polymorfa/hypermeow"
+	waProto "github.com/polymorfa/hypermeow/binary/proto"
 	"google.golang.org/protobuf/proto"
 )
 
