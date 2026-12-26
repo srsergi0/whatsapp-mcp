@@ -2083,13 +2083,59 @@ func registerActionHandler(mux *http.ServeMux, sessions *SessionManager) {
 			}
 			ok("answer delivered", map[string]interface{}{"next_step": "Call wait_call again."})
 
-		case "set_auto_answer":
-			numbers := pStrList(p, "numbers")
-			if err := setAutoAnswer(sess.Dir, numbers, pInt(p, "after_seconds"), pStr(p, "instructions")); err != nil {
+		case "tell_call":
+			call, err := sess.Calls.get(pStr(p, "call_id"))
+			if err != nil {
 				fail(err)
 				return
 			}
-			ok("auto answer saved", map[string]interface{}{"enabled": len(numbers) > 0, "numbers": numbers, "after_seconds": pInt(p, "after_seconds")})
+			voice, message := call.voice.Load(), strings.TrimSpace(pStr(p, "message"))
+			if voice == nil {
+				fail(fmt.Errorf("the voice AI is not in this call"))
+				return
+			}
+			if message == "" {
+				fail(fmt.Errorf("message is required"))
+				return
+			}
+			if err := voice.tell(message); err != nil {
+				fail(err)
+				return
+			}
+			ok("message delivered", map[string]interface{}{"next_step": "Call wait_call again."})
+
+		case "set_auto_answer":
+			numbers := pStrList(p, "numbers")
+			if err := setAutoAnswer(sess.Dir, numbers, pInt(p, "after_seconds"), pStr(p, "instructions"), pBool(p, "with_chat")); err != nil {
+				fail(err)
+				return
+			}
+			ok("auto answer saved", map[string]interface{}{"enabled": len(numbers) > 0, "numbers": numbers, "after_seconds": pInt(p, "after_seconds"), "with_chat": pBool(p, "with_chat")})
+
+		case "set_call_message":
+			chat, err := parseJID(strings.TrimPrefix(strings.TrimSpace(pStr(p, "chat_jid")), "+"))
+			if err == nil && (chat.User == "" || onlyDigits(chat.User) != chat.User || (chat.Server != types.DefaultUserServer && chat.Server != types.HiddenUserServer)) {
+				err = fmt.Errorf("chat_jid must be one person, not a group")
+			}
+			message, hours := pStr(p, "message"), pInt(p, "hours")
+			if hours == 0 {
+				hours = 24
+			}
+			if err == nil && message != "" {
+				_, err = readVoiceConfig(sess.Dir) // without a voice AI nobody would give the message
+			}
+			if err == nil && (hours < 1 || hours > 720) {
+				err = fmt.Errorf("hours must be between 1 and 720")
+			}
+			if err == nil {
+				err = sess.Store.setCallMessage(chat.ToNonAD().String(), message, time.Duration(hours)*time.Hour)
+			}
+			if err != nil {
+				fail(err)
+				return
+			}
+			ok("call message saved", map[string]interface{}{"chat_jid": chat.ToNonAD().String(), "active": message != "",
+				"expires": time.Now().Add(time.Duration(hours) * time.Hour).Format(time.RFC3339)})
 
 		case "list_calls":
 			ok("calls", sess.Calls.list())

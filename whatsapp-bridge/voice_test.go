@@ -111,7 +111,18 @@ func TestGeminiVoiceCall(t *testing.T) {
 				break
 			}
 		}
+		for { // and the agent can also speak up on its own
+			_, data, err := conn.Read(ctx)
+			if err != nil {
+				t.Errorf("no message from the agent: %v", err)
+				return
+			}
+			if bytes.Contains(data, []byte(`{"text":"`+voiceColleague+` It is free."}`)) {
+				break
+			}
+		}
 		for _, m := range []string{
+			`{"toolCall":{"functionCalls":[{"id":"q2","name":"ask_colleague","args":{"question":"Send the price list."}}]}}`,
 			`{"toolCall":{"functionCalls":[{"id":"1","name":"end_call"}]}}`,
 			// The goodbye keeps arriving after end_call.
 			`{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"` + voice + `"}}]}}}`,
@@ -137,7 +148,7 @@ func TestGeminiVoiceCall(t *testing.T) {
 	go func() { // the agent
 		for {
 			if q, ok := v.pending(); ok {
-				if q.Text != "Is there parking?" || v.answer("other", "x") == nil || v.answer(q.ID, "Yes, at the back.") != nil || v.answer(q.ID, "again") == nil {
+				if q.Text != "Is there parking?" || v.answer("other", "x") == nil || v.answer(q.ID, "Yes, at the back.") != nil || v.answer(q.ID, "again") == nil || v.tell("It is free.") != nil {
 					t.Errorf("question %+v was not handled once", q)
 				}
 				return
@@ -147,6 +158,9 @@ func TestGeminiVoiceCall(t *testing.T) {
 	}()
 	if err := v.converse(audio, voiceCallInfo{Direction: "outgoing"}); err != nil {
 		t.Fatal(err)
+	}
+	if left := v.unanswered(); len(left) != 1 || left[0] != "Send the price list." {
+		t.Fatalf("unanswered = %q", left)
 	}
 	if n := spoken(); n != 2*16000 {
 		t.Fatalf("the call played %d samples, want two seconds", n)
@@ -264,23 +278,23 @@ func TestVoiceConfig(t *testing.T) {
 		t.Fatal("only listed numbers are answered")
 	}
 
-	if err := setAutoAnswer(dir, []string{"+51 999 999 999"}, 10, "Take a message."); err != nil {
+	if err := setAutoAnswer(dir, []string{"+51 999 999 999"}, 10, "Take a message.", true); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err = readVoiceConfig(dir)
-	if err != nil || cfg.APIKey != "k" || !cfg.answers("51999999999") || cfg.answers("51900000004") || cfg.AnswerAfter != 10 || cfg.AnswerInstructions != "Take a message." {
+	if err != nil || cfg.APIKey != "k" || !cfg.answers("51999999999") || cfg.answers("51900000004") || cfg.AnswerAfter != 10 || !cfg.AnswerWithChat || cfg.AnswerInstructions != "Take a message." {
 		t.Fatalf("cfg=%+v err=%v", cfg, err)
 	}
-	if setAutoAnswer(dir, []string{"Ana"}, 0, "") == nil || setAutoAnswer(dir, []string{"*"}, 90, "") == nil {
+	if setAutoAnswer(dir, []string{"Ana"}, 0, "", false) == nil || setAutoAnswer(dir, []string{"*"}, 90, "", false) == nil {
 		t.Fatal("a name or a long wait must be refused")
 	}
-	if err := setAutoAnswer(dir, []string{"*"}, 0, ""); err != nil {
+	if err := setAutoAnswer(dir, []string{"*"}, 0, "", false); err != nil {
 		t.Fatal(err)
 	}
 	if cfg, _ = readVoiceConfig(dir); !cfg.answers("51900000004") || !cfg.answers("") {
 		t.Fatal("* answers everyone")
 	}
-	if err := setAutoAnswer(dir, nil, 0, ""); err != nil {
+	if err := setAutoAnswer(dir, nil, 0, "", false); err != nil {
 		t.Fatal(err)
 	}
 	if cfg, _ = readVoiceConfig(dir); cfg.answers("51900000004") {

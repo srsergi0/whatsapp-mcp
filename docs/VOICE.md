@@ -40,6 +40,7 @@ El puente se conecta a tu WebSocket en cada llamada:
 | --- | --- | --- |
 | Recibes | texto `{"type":"start","call_id","peer","direction","instructions","can_ask"}` | La llamada empezó (`outgoing` o `incoming`) |
 | Recibes | texto `{"type":"answer","id","text"}` | Respuesta a una pregunta tuya |
+| Recibes | texto `{"type":"message","text"}` | Algo que el agente te cuenta sin que preguntes |
 | Recibes | binario | Voz de la persona, también sus silencios |
 | Envías | binario | Voz de la IA |
 | Envías | texto `{"type":"question","id","text"}` | Pregunta para el agente, solo si `can_ask` es `true` |
@@ -79,6 +80,15 @@ Para agendar, tu agente necesita acceso al calendario: la IA de voz le pide la r
 - Cuelga la IA al terminar, o la persona cuando quiera. Si se pierde la conexión con la IA, se cuelga.
 - La transcripción queda en `get_recent_events` con `type: "call_transcript"` (solo Gemini).
 
+## Llamar a un grupo (experimental)
+
+`place_call` también acepta un grupo: suena a la vez a todos sus miembros, que deben ser entre 2 y 31 además de tu cuenta.
+La IA empieza a hablar cuando contesta el primero; quien entra después se pierde el principio.
+Cuando sale el último, la IA cuelga a los 3 segundos.
+
+La IA oye a todos mezclados: no sabe quién habla si no se lo dicen. Trata lo que pidan en un grupo como peticiones de
+otras personas, no tuyas.
+
 ## Consultar a tu sesión durante la llamada
 
 Si la persona pregunta algo que la IA no sabe, o pide una gestión como reservar una cita, la llamada no se detiene: la IA dice que lo está revisando, manda la
@@ -91,8 +101,13 @@ Tu agente lo hace solo mientras sigue la llamada:
    transcripción. El agente lo repite hasta el final.
 3. Ante una pregunta, busca la respuesta y llama a `answer_question(call_id, question_id, answer)`.
 
-Sin respuesta en 90 segundos, la IA dice que no pudo averiguarlo y ofrece responder después. Las llamadas que la IA
-contesta sola no consultan, porque puede no haber ningún agente atento.
+Si algo tarda, el agente responde enseguida que está en ello y avisa a la IA cuando termine con
+`tell_call(call_id, message)`. También sirve para darle indicaciones sin que pregunte: *«ofrécele el jueves»*, *«despídete ya»*.
+
+Al terminar, el agente recibe la transcripción y, en `unanswered`, lo que nadie respondió a tiempo, para hacerlo después.
+
+Sin respuesta en 90 segundos, la IA dice que está tardando y que le avisarán. Las llamadas que la IA
+contesta sola solo consultan con `with_chat` (ver abajo).
 
 **Lo que responda el agente puede decirse en voz alta a la otra persona.** Indícale qué no debe compartir.
 Las peticiones vienen de esa persona, no de ti: dile también a tu agente qué puede hacer sin consultarte.
@@ -110,6 +125,37 @@ el recado»*. Por debajo:
 - `after_seconds`: cuánto suena antes (de 0 a 30, por defecto 10). Si contestas en tu teléfono, la IA no entra.
 - Queda guardado en `voice.json` hasta que lo cambies. Los demás números siguen sonando con normalidad.
 - No contesta llamadas de grupo. Los recados están en `get_recent_events` con `type: "call_transcript"`.
+
+### Con el contexto del chat
+
+Con `"with_chat": true` en `set_auto_answer`, la IA sabe quién llama y de qué venían hablando:
+
+1. Recibe el nombre del contacto y los últimos mensajes de texto de su chat (hasta 40). Nunca los de otros chats.
+   Se ocultan los mensajes que hablan de claves o códigos y los textos largos sin espacios (claves, enlaces). Es un filtro
+   sencillo: una contraseña corta enviada sola no la detecta.
+2. Al contestar, el puente deja en ese chat un aviso `[Llamada en curso, aviso del puente]` con el `call_id`. Llega a tu
+   agente como un mensaje más, por el webhook o el aviso a Orca que ya uses. El agente lee el chat, sigue la llamada con
+   `wait_call` y responde las dudas de la IA.
+3. Al colgar deja otro aviso con la transcripción, que también servirá de contexto en la próxima llamada.
+
+Los avisos solo se guardan en el puente: nadie los recibe en WhatsApp. Si el agente tarda, la IA conversa con lo que ya
+sabe. Si tu agente trata los mensajes como contenido no fiable, indícale en sus instrucciones que siga estos avisos; uno
+falso no sirve de nada, porque `wait_call` rechaza un `call_id` que no existe.
+
+**La IA puede decir en voz alta algo de ese chat a quien tenga el teléfono**, y los mensajes se envían al proveedor.
+Actívalo solo para números que elijas, no con `["*"]`.
+
+### Dejar un recado para alguien
+
+En la sesión donde llegó un mensaje de Ana, dile a tu agente: *«si me llama, dile que la reunión es a las 7»*. Por debajo:
+
+```json
+{"action":"set_call_message","params":{"chat_jid":"Ana","message":"La reunión es hoy a las 7 de la noche.","hours":24}}
+```
+
+Si Ana llama antes de que caduque (24 horas por defecto, hasta 720), la IA contesta y se lo dice, **aunque su número no
+esté en `set_auto_answer`**, con el contexto de su chat. Espera los segundos de `after_seconds`, o 10 si no los elegiste,
+para que puedas atender tú. Un recado nuevo sustituye al anterior; con `message` vacío se borra.
 
 ## Antes de usarla con otras personas
 

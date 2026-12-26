@@ -42,6 +42,8 @@ const aliases: Record<string, string> = {
   answer_call: 'contestar atender llamada',
   wait_call: 'seguir esperar llamada preguntas ia transcripcion',
   answer_question: 'responder pregunta duda durante llamada ia',
+  tell_call: 'decir avisar indicar ia durante llamada en curso mensaje',
+  set_call_message: 'si me llama dile recado mensaje reunion contestar llamada persona',
   set_auto_answer: 'contestar automaticamente llamadas entrantes contestador ia',
   hangup_call: 'colgar terminar llamada',
   play_call_audio: 'reproducir inyectar audio voz llamada',

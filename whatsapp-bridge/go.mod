@@ -40,3 +40,6 @@ require (
 	golang.org/x/text v0.44.0 // indirect
 	rsc.io/qr v0.2.0 // indirect
 )
+
+// Group calls are silent without https://github.com/purpshell/meowcaller/pull/77: drop this once it is merged.
+replace github.com/purpshell/meowcaller => github.com/srsergi0/meowcaller v0.0.0-20261226133245-8f5c53f1b4c0
