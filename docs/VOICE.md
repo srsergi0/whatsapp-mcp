@@ -106,7 +106,8 @@ Si algo tarda, el agente responde enseguida que está en ello y avisa a la IA cu
 
 Al terminar, el agente recibe la transcripción y, en `unanswered`, lo que nadie respondió a tiempo, para hacerlo después.
 
-Sin respuesta en 90 segundos, la IA dice que está tardando y que le avisarán. Las llamadas que la IA
+Sin respuesta en 90 segundos (30 si ningún agente ha llamado a `wait_call`), la IA dice que no tiene el dato y que deja la
+pregunta anotada. Las llamadas que la IA
 contesta sola solo consultan con `with_chat` (ver abajo).
 
 **Lo que responda el agente puede decirse en voz alta a la otra persona.** Indícale qué no debe compartir.

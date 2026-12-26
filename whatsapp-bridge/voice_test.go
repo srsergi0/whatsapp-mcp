@@ -389,3 +389,42 @@ func TestGeminiHearsThePersonOnlyAfterItsOpening(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A question must not keep the person waiting when no agent follows the call.
+func TestVoiceQuestionWithoutAgent(t *testing.T) {
+	old := voiceFollowLimit
+	voiceFollowLimit = 50 * time.Millisecond
+	defer func() { voiceFollowLimit = old }()
+	replies := make(chan string, 2)
+	url := voiceServer(t, func(ctx context.Context, r *http.Request, conn *websocket.Conn) {
+		for {
+			_, data, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			replies <- string(data)
+		}
+	})
+	for _, followed := range []bool{false, true} {
+		v, err := openVoice(context.Background(), &voiceConfig{Provider: "custom", URL: url}, "Hi.", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.followed.Store(followed)
+		v.ask(voiceQuestion{ID: "q1", Text: "Where?"})
+		select {
+		case got := <-replies:
+			if followed || !strings.Contains(got, "Nobody has answered") {
+				t.Fatalf("followed=%v, reply = %s", followed, got)
+			}
+		case <-time.After(500 * time.Millisecond):
+			if !followed {
+				t.Fatal("the AI was left waiting")
+			}
+		}
+		if left := v.unanswered(); len(left) != 1 {
+			t.Fatalf("unanswered = %q", left)
+		}
+		v.conn.CloseNow()
+	}
+}
