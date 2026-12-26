@@ -250,6 +250,7 @@ func (m *CallManager) wait(id string, limit time.Duration) (map[string]interface
 			return m.result(id)
 		}
 		if voice := call.voice.Load(); voice != nil {
+			voice.followed.Store(true)
 			if q, ok := voice.pending(); ok {
 				return map[string]interface{}{"status": "question", "question_id": q.ID, "question": q.Text,
 					"next_step": "The person is on the line: find the answer quickly, send it with answer_question, then call wait_call again."}, nil
