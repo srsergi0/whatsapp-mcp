@@ -41,5 +41,6 @@ require (
 	rsc.io/qr v0.2.0 // indirect
 )
 
-// Group calls are silent without https://github.com/purpshell/meowcaller/pull/77: drop this once it is merged.
-replace github.com/purpshell/meowcaller => github.com/srsergi0/meowcaller v0.0.0-20261226133245-8f5c53f1b4c0
+// Group calls are silent without https://github.com/purpshell/meowcaller/pull/77, and incoming calls can be without
+// https://github.com/purpshell/meowcaller/pull/74: drop this once both are merged.
+replace github.com/purpshell/meowcaller => github.com/srsergi0/meowcaller v0.0.0-20261226134601-e0cf130e63b4

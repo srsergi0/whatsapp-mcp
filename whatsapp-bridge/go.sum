@@ -43,8 +43,8 @@ github.com/polymorfa/libsignal-protocol-go v0.2.3-0.20261204115741-f1acc0eb51ba 
 github.com/polymorfa/libsignal-protocol-go v0.2.3-0.20261204115741-f1acc0eb51ba/go.mod h1:B5KZPsgswdf1eCvC+PZ7z45g5OECgqy6Zb0o7I5CcNQ=
 github.com/rs/zerolog v1.35.1 h1:m7xQeoiLIiV0BCEY4Hs+j2NG4Gp2o2KPKmhnnLiazKI=
 github.com/rs/zerolog v1.35.1/go.mod h1:EjML9kdfa/RMA7h/6z6pYmq1ykOuA8/mjWaEvGI+jcw=
-github.com/srsergi0/meowcaller v0.0.0-20261226133245-8f5c53f1b4c0 h1:D6RIzNu/0OyHTGlKh2N0KDM8JuTUsu7yTZlXyaiwGZA=
-github.com/srsergi0/meowcaller v0.0.0-20261226133245-8f5c53f1b4c0/go.mod h1:f6pCb0y+awhe7ZsbB+3uisWL0RVSqGn08VpXT4a8ZI4=
+github.com/srsergi0/meowcaller v0.0.0-20261226134601-e0cf130e63b4 h1:Y+571szWLjs8w24EkBBehA0qjjHoaAMRM7JvxnmS4rw=
+github.com/srsergi0/meowcaller v0.0.0-20261226134601-e0cf130e63b4/go.mod h1:f6pCb0y+awhe7ZsbB+3uisWL0RVSqGn08VpXT4a8ZI4=
 github.com/stretchr/testify v1.12.0 h1:K6Mr6jO9JICuend/5xzTM03ydSV3vdNRYAdPSukj8uI=
 github.com/stretchr/testify v1.12.0/go.mod h1:bOYBZb5qJ00vPzWfIqBUZPaxK8jWiXc6d3ErP4Ca9Gw=
 go.mau.fi/util v0.11.1 h1:TOxiPZ0XLkpp3CBItIocTnW6rBsGv4fVLa70iBMTXh0=
