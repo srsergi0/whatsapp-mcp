@@ -252,7 +252,7 @@ func (m *SessionManager) openSession(meta SessionMeta) (*WhatsAppSession, error)
 		Logger:    sessLogger,
 	}
 	attachSessionEventHandler(sess)
-	sess.Calls = newCallManager(client, dir, sessLogger, func(eventType string, data map[string]interface{}) {
+	sess.Calls = newCallManager(client, dir, messageStore, sessLogger, func(eventType string, data map[string]interface{}) {
 		data["session"] = sess.Name
 		messageStore.LogEvent(eventType, data)
 	})

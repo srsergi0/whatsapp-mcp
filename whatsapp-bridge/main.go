@@ -128,6 +128,14 @@ func NewMessageStoreAt(dir string) (*MessageStore, error) {
 			PRIMARY KEY (id, chat_jid)
 		);
 
+		-- What the owner wants the voice AI to tell someone if they call. Times are Unix seconds.
+		CREATE TABLE IF NOT EXISTS call_messages (
+			chat_jid TEXT PRIMARY KEY,
+			message TEXT,
+			created INTEGER,
+			expires INTEGER
+		);
+
 		CREATE TABLE IF NOT EXISTS sticker_audio (
 			message_id TEXT,
 			chat_jid TEXT,
