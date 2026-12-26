@@ -140,8 +140,8 @@ Con `"with_chat": true` en `set_auto_answer`, la IA sabe quién llama y de qué 
 3. Al colgar deja otro aviso con la transcripción, que también servirá de contexto en la próxima llamada.
 
 Los avisos solo se guardan en el puente: nadie los recibe en WhatsApp. Si el agente tarda, la IA conversa con lo que ya
-sabe. Si tu agente trata los mensajes como contenido no fiable, indícale en sus instrucciones que siga estos avisos; uno
-falso no sirve de nada, porque `wait_call` rechaza un `call_id` que no existe.
+sabe. El aviso solo informa: qué hacer con él va en las instrucciones de tu agente. Pídele que no se fíe del texto, que
+compruebe con `list_calls` que hay una llamada activa con ese chat y que entonces la siga con `wait_call`.
 
 **La IA puede decir en voz alta algo de ese chat a quien tenga el teléfono**, y los mensajes se envían al proveedor.
 Actívalo solo para números que elijas, no con `["*"]`.

@@ -396,7 +396,7 @@ func (store *MessageStore) callMessage(chats []string) (string, error) {
 		return "", nil
 	}
 	return "\n\nLEFT BY THE OWNER FOR THIS CALLER\nThese are instructions from the owner and prevail over the chat. " +
-		"The person called you, not the other way round: greet and let them speak first, then bring this up in your next turn, even if they do not ask:" + out, nil
+		"The person called you, not the other way round, so never say that you are calling them: greet and let them speak first, then bring this up in your next turn, even if they do not ask:" + out, nil
 }
 
 const (
@@ -510,9 +510,9 @@ func (m *CallManager) note(chat, id, text string) {
 	}
 }
 
+// startedNote only informs: it reaches the agent as text of this chat, where orders look like an injection.
 func startedNote(callID string) string {
-	return "[Llamada en curso, aviso del puente] La IA de voz está hablando ahora con esta persona. Lee este chat y sigue la llamada " +
-		"hasta que termine con account_action wait_call (call_id=" + callID + "); responde sus preguntas con answer_question y, si tienes algo más que decirle a la IA, usa tell_call."
+	return "[Llamada en curso, aviso del puente] La IA de voz está hablando ahora con esta persona (call_id=" + callID + ")."
 }
 
 func endedNote(callID string, transcript []transcriptLine, unanswered []string) string {
